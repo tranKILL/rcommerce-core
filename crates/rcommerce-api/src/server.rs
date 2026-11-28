@@ -1858,6 +1858,7 @@ pub fn api_routes(app_state: AppState) -> Router<AppState> {
         .merge(crate::routes::articles::router())
         // Product documents
         .merge(crate::routes::product_links::router())
+        .merge(crate::routes::offline_catalogue::router())
         // Digital downloads: the token in the path is the credential
         .merge(crate::routes::downloads_router())
         .route_layer(middleware::from_fn_with_state(

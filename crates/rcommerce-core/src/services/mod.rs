@@ -26,6 +26,7 @@ pub mod loyalty_service;
 pub mod marketing_consent;
 pub mod media;
 pub mod newsletter_service;
+pub mod offline_catalogue;
 pub mod order_events;
 pub mod order_service;
 pub mod pos;

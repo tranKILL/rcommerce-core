@@ -36,6 +36,7 @@ R Commerce provides a complete API-first ecommerce platform with:
 | [21-articles-and-media.md](21-articles-and-media.md) | News, building guides, their categories and products, uploaded pictures |
 | [22-product-links.md](22-product-links.md) | Product documents (technical sheets, declarations...) and the outside link checker |
 | [23-promotion-preview.md](23-promotion-preview.md) | What a draft promotion would do: reach, prices, example carts, overlaps |
+| [24-offline-catalogue.md](24-offline-catalogue.md) | The catalogue apps keep on the device: version and pages of codes, titles, prices |
 
 ## API Endpoints
 

@@ -3676,6 +3676,102 @@ async fn test_stock_counts() {
     app.cleanup().await.ok();
 }
 
+/// The offline catalogue: a version that changes with the catalogue, pages of
+/// active products with code, title, price and picture
+#[tokio::test]
+#[ignore = "Requires PostgreSQL database with proper permissions"]
+async fn test_offline_catalogue() {
+    let app = TestApp::new().await.expect("Failed to create test app");
+    let mut ids = Vec::new();
+    for title in ["Offline Cement", "Offline Sand", "Offline Gravel"] {
+        ids.push(
+            app.create_test_product(title, Decimal::new(700, 2), 5)
+                .await
+                .unwrap(),
+        );
+    }
+    let gtin = format!("54{:011}", rand::random::<u32>());
+    sqlx::query("UPDATE products SET gtin = $1 WHERE id = $2")
+        .bind(&gtin)
+        .bind(ids[0])
+        .execute(&app.db_pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE products SET is_active = false WHERE id = $1")
+        .bind(ids[2])
+        .execute(&app.db_pool)
+        .await
+        .unwrap();
+    let get = |path: String| {
+        let client = app.http_client.clone();
+        let url = format!("{}/api/v1{path}", app.base_url());
+        async move {
+            let response = client.get(url).send().await.unwrap();
+            let status = response.status().as_u16();
+            (
+                status,
+                response
+                    .json::<serde_json::Value>()
+                    .await
+                    .unwrap_or_default(),
+            )
+        }
+    };
+
+    let (status, version) = get("/catalogue/offline/version?lang=fr".into()).await;
+    assert_eq!(status, 200, "{version}");
+    let first_version = version["version"].as_str().unwrap().to_string();
+
+    // Every page, two items at a time
+    let mut items = Vec::new();
+    let mut after: Option<String> = None;
+    loop {
+        let path = match &after {
+            Some(a) => format!("/catalogue/offline?lang=fr&limit=2&after={a}"),
+            None => "/catalogue/offline?lang=fr&limit=2".to_string(),
+        };
+        let (status, page) = get(path).await;
+        assert_eq!(status, 200, "{page}");
+        assert!(page["items"].as_array().unwrap().len() <= 2);
+        items.extend(page["items"].as_array().unwrap().iter().cloned());
+        match page["next"].as_str() {
+            Some(next) => after = Some(next.to_string()),
+            None => break,
+        }
+    }
+    let mine: Vec<_> = items
+        .iter()
+        .filter(|i| ids.iter().any(|id| i["product_id"] == id.to_string()))
+        .collect();
+    assert_eq!(mine.len(), 2, "inactive products left out: {mine:?}");
+    let cement = mine
+        .iter()
+        .find(|i| i["product_id"] == ids[0].to_string())
+        .unwrap();
+    assert_eq!(cement["gtin"], gtin.as_str());
+    assert_eq!(cement["title"], "Offline Cement");
+    assert_eq!(cement["price"], "7.00");
+    assert!(
+        cement.get("available").is_none(),
+        "no stock in the public catalogue"
+    );
+
+    // A price change gives a new version
+    sqlx::query("UPDATE products SET price = 7.50 WHERE id = $1")
+        .bind(ids[1])
+        .execute(&app.db_pool)
+        .await
+        .unwrap();
+    let (_, changed) = get("/catalogue/offline/version?lang=fr".into()).await;
+    assert_ne!(
+        changed["version"].as_str().unwrap(),
+        first_version,
+        "{changed}"
+    );
+
+    app.cleanup().await.ok();
+}
+
 /// POST a JSON body, optionally with a bearer token; returns the status and JSON body
 async fn post_json(
     app: &TestApp,

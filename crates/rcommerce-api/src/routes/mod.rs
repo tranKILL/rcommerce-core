@@ -23,6 +23,7 @@ pub mod location;
 pub mod loyalty;
 pub mod marketing;
 pub mod newsletter;
+pub mod offline_catalogue;
 pub mod order;
 pub mod order_delivery;
 pub mod order_history;
