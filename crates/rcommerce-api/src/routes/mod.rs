@@ -45,6 +45,7 @@ pub mod shop_orders;
 pub mod staff_lists;
 pub mod statistics;
 pub mod stock_alerts;
+pub mod stock_tools;
 pub mod subscription;
 pub mod two_factor;
 pub mod webhook;

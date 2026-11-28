@@ -1925,6 +1925,7 @@ pub fn api_routes(app_state: AppState) -> Router<AppState> {
         .merge(crate::routes::webhook_router())
         .merge(crate::routes::downloads_admin_router())
         .merge(crate::routes::inventory_admin_router())
+        .merge(crate::routes::stock_tools::admin_router())
         .merge(crate::routes::two_factor::admin_router())
         .merge(crate::routes::marketing::admin_router())
         .merge(crate::routes::cart_reminders::admin_router())

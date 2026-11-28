@@ -3206,6 +3206,476 @@ async fn test_inventory_receipts_adjustments_and_history() {
     app.cleanup().await.ok();
 }
 
+/// A shop for the staff tool tests
+async fn test_shop(app: &TestApp, name: &str) -> Uuid {
+    sqlx::query_scalar("INSERT INTO inventory_locations (name, code) VALUES ($1, $2) RETURNING id")
+        .bind(name)
+        .bind(format!("S-{}", Uuid::new_v4().simple()))
+        .fetch_one(&app.db_pool)
+        .await
+        .unwrap()
+}
+
+/// Send `method path` with a bearer token and an optional JSON body; returns
+/// the status and the JSON answer
+async fn staff_call(
+    app: &TestApp,
+    method: reqwest::Method,
+    path: &str,
+    token: &str,
+    body: Option<serde_json::Value>,
+) -> (u16, serde_json::Value) {
+    let mut request = app
+        .http_client
+        .request(method, format!("{}/api/v1{path}", app.base_url()))
+        .bearer_auth(token);
+    if let Some(body) = body {
+        request = request.json(&body);
+    }
+    let response = request.send().await.expect("request failed");
+    let status = response.status().as_u16();
+    (
+        status,
+        response.json().await.unwrap_or(serde_json::Value::Null),
+    )
+}
+
+/// Free, reserved and incoming stock of a product at a shop
+async fn shop_stock(app: &TestApp, product: Uuid, shop: Uuid) -> (i32, i32, i32) {
+    sqlx::query_as(
+        "SELECT available_quantity, reserved_quantity, incoming_quantity FROM inventory_levels \
+         WHERE product_id = $1 AND variant_id IS NULL AND location_id = $2",
+    )
+    .bind(product)
+    .bind(shop)
+    .fetch_optional(&app.db_pool)
+    .await
+    .unwrap()
+    .unwrap_or((0, 0, 0))
+}
+
+/// Staff lookup by scanned code with stock in every shop; transfers between
+/// shops (ship, receive with a shortfall, cancel) and their movements
+#[tokio::test]
+#[ignore = "Requires PostgreSQL database with proper permissions"]
+async fn test_staff_lookup_and_transfers() {
+    use reqwest::Method;
+    let app = TestApp::new().await.expect("Failed to create test app");
+    let admin = app.admin_token().await.expect("Failed to create admin");
+    let (customer, password) = app.create_test_customer().await.unwrap();
+    let customer_token = app.login(&customer.email, &password).await.unwrap();
+    let product = app
+        .create_test_product("Transfer Block", Decimal::new(129, 2), 0)
+        .await
+        .unwrap();
+    let gtin = format!("54{:011}", rand::random::<u32>());
+    sqlx::query("UPDATE products SET gtin = $1 WHERE id = $2")
+        .bind(&gtin)
+        .bind(product)
+        .execute(&app.db_pool)
+        .await
+        .unwrap();
+    let (north, south) = (
+        test_shop(&app, "North").await,
+        test_shop(&app, "South").await,
+    );
+    let receipt = serde_json::json!({"location_id": north, "lines": [{"product_id": product, "quantity": 20}]});
+    let (status, _) = staff_call(
+        &app,
+        Method::POST,
+        "/admin/inventory/receipts",
+        &admin,
+        Some(receipt),
+    )
+    .await;
+    assert_eq!(status, 201);
+
+    // Lookup: the scanned GTIN (with a leading zero, as some scanners send
+    // it), stock in each shop; customers refused, unknown codes not found
+    let path = format!("/admin/inventory/lookup?code=0{gtin}");
+    assert_eq!(
+        staff_call(&app, Method::GET, &path, &customer_token, None)
+            .await
+            .0,
+        403
+    );
+    let (status, found) = staff_call(&app, Method::GET, &path, &admin, None).await;
+    assert_eq!(status, 200, "{found}");
+    assert_eq!(found["product"]["product_id"], product.to_string());
+    let stock_at = |shop: Uuid| {
+        found["stock"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["location_id"] == shop.to_string())
+            .cloned()
+    };
+    assert_eq!(stock_at(north).unwrap()["available"], 20, "{found}");
+    assert_eq!(
+        stock_at(south).unwrap()["available"],
+        0,
+        "every shop is listed: {found}"
+    );
+    let (status, _) = staff_call(
+        &app,
+        Method::GET,
+        "/admin/inventory/lookup?code=NO-SUCH-CODE",
+        &admin,
+        None,
+    )
+    .await;
+    assert_eq!(status, 404);
+
+    // A transfer needs two different shops and positive quantities
+    let transfer = |from: Uuid, to: Uuid, quantity: i32| {
+        serde_json::json!({
+        "from_location_id": from, "to_location_id": to, "note": "for a site order",
+        "lines": [{"product_id": product, "quantity": quantity}]})
+    };
+    let (status, _) = staff_call(
+        &app,
+        Method::POST,
+        "/admin/inventory/transfers",
+        &admin,
+        Some(transfer(north, north, 5)),
+    )
+    .await;
+    assert_eq!(status, 400);
+    let (status, _) = staff_call(
+        &app,
+        Method::POST,
+        "/admin/inventory/transfers",
+        &admin,
+        Some(transfer(north, south, 0)),
+    )
+    .await;
+    assert_eq!(status, 400);
+    let (status, _) = staff_call(
+        &app,
+        Method::POST,
+        "/admin/inventory/transfers",
+        &customer_token,
+        Some(transfer(north, south, 8)),
+    )
+    .await;
+    assert_eq!(status, 403);
+    let (status, created) = staff_call(
+        &app,
+        Method::POST,
+        "/admin/inventory/transfers",
+        &admin,
+        Some(transfer(north, south, 8)),
+    )
+    .await;
+    assert_eq!(status, 201, "{created}");
+    assert_eq!(created["status"], "open");
+    let id = created["id"].as_str().unwrap().to_string();
+    let number = created["number"].as_str().unwrap().to_string();
+    assert_eq!(
+        shop_stock(&app, product, north).await,
+        (20, 0, 0),
+        "nothing moves before shipping"
+    );
+
+    // Shipping takes the stock out of the sender; the receiver sees it coming
+    let (status, shipped) = staff_call(
+        &app,
+        Method::POST,
+        &format!("/admin/inventory/transfers/{id}/ship"),
+        &admin,
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{shipped}");
+    assert_eq!(shipped["status"], "shipped");
+    assert_eq!(shop_stock(&app, product, north).await.0, 12);
+    assert_eq!(shop_stock(&app, product, south).await.2, 8);
+    let (status, _) = staff_call(
+        &app,
+        Method::POST,
+        &format!("/admin/inventory/transfers/{id}/cancel"),
+        &admin,
+        None,
+    )
+    .await;
+    assert_eq!(status, 409, "a shipped transfer cannot be cancelled");
+
+    // Shipping more than the free stock is refused
+    let (_, big) = staff_call(
+        &app,
+        Method::POST,
+        "/admin/inventory/transfers",
+        &admin,
+        Some(transfer(north, south, 50)),
+    )
+    .await;
+    let big_id = big["id"].as_str().unwrap().to_string();
+    let (status, _) = staff_call(
+        &app,
+        Method::POST,
+        &format!("/admin/inventory/transfers/{big_id}/ship"),
+        &admin,
+        None,
+    )
+    .await;
+    assert_eq!(status, 400);
+    let (status, cancelled) = staff_call(
+        &app,
+        Method::POST,
+        &format!("/admin/inventory/transfers/{big_id}/cancel"),
+        &admin,
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(cancelled["status"], "cancelled");
+
+    // The receiving shop lists it, receives 7 of 8: the shortfall stays on the line
+    let (_, incoming) = staff_call(
+        &app,
+        Method::GET,
+        &format!("/admin/inventory/transfers?location_id={south}&direction=in&status=shipped"),
+        &admin,
+        None,
+    )
+    .await;
+    let listed = incoming["transfers"].as_array().unwrap();
+    assert!(listed.iter().any(|t| t["id"] == id.as_str()), "{incoming}");
+    let line = shipped["lines"][0]["id"].as_str().unwrap().to_string();
+    let receive = serde_json::json!({"lines": [{"line_id": line, "received": 7}]});
+    let (status, received) = staff_call(
+        &app,
+        Method::POST,
+        &format!("/admin/inventory/transfers/{id}/receive"),
+        &admin,
+        Some(receive.clone()),
+    )
+    .await;
+    assert_eq!(status, 200, "{received}");
+    assert_eq!(received["status"], "received");
+    assert_eq!(received["lines"][0]["received"], 7);
+    assert_eq!(shop_stock(&app, product, south).await, (7, 0, 0));
+    let (status, _) = staff_call(
+        &app,
+        Method::POST,
+        &format!("/admin/inventory/transfers/{id}/receive"),
+        &admin,
+        Some(receive),
+    )
+    .await;
+    assert_eq!(status, 409, "received once");
+
+    // Both shops' movements name the transfer
+    let (_, history) = staff_call(
+        &app,
+        Method::GET,
+        &format!("/admin/inventory/movements?product_id={product}"),
+        &admin,
+        None,
+    )
+    .await;
+    let transfers: Vec<_> = history["movements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["reason"] == "transfer")
+        .collect();
+    assert_eq!(transfers.len(), 2, "{history}");
+    assert!(
+        transfers.iter().all(|m| m["reference"] == number.as_str()),
+        "{history}"
+    );
+
+    app.cleanup().await.ok();
+}
+
+/// Stock counts: one open count per shop, scans add or set, differences
+/// against the shelf (free + reserved), apply books them; never below what
+/// orders reserve
+#[tokio::test]
+#[ignore = "Requires PostgreSQL database with proper permissions"]
+async fn test_stock_counts() {
+    use reqwest::Method;
+    let app = TestApp::new().await.expect("Failed to create test app");
+    let admin = app.admin_token().await.expect("Failed to create admin");
+    let (customer, password) = app.create_test_customer().await.unwrap();
+    let customer_token = app.login(&customer.email, &password).await.unwrap();
+    let shop = test_shop(&app, "Counted").await;
+    let first = app
+        .create_test_product("Counted Bag", Decimal::new(850, 2), 0)
+        .await
+        .unwrap();
+    let second = app
+        .create_test_product("Counted Sheet", Decimal::new(1200, 2), 0)
+        .await
+        .unwrap();
+    let receipt = serde_json::json!({"location_id": shop, "lines": [
+        {"product_id": first, "quantity": 10}, {"product_id": second, "quantity": 5}]});
+    staff_call(
+        &app,
+        Method::POST,
+        "/admin/inventory/receipts",
+        &admin,
+        Some(receipt),
+    )
+    .await;
+    // Orders hold 2 of the first product and 3 of the second (still on the shelf)
+    sqlx::query(
+        "UPDATE inventory_levels SET available_quantity = available_quantity - 2, reserved_quantity = 2 \
+         WHERE product_id = $1 AND location_id = $2",
+    ).bind(first).bind(shop).execute(&app.db_pool).await.unwrap();
+    sqlx::query(
+        "UPDATE inventory_levels SET available_quantity = available_quantity - 3, reserved_quantity = 3 \
+         WHERE product_id = $1 AND location_id = $2",
+    ).bind(second).bind(shop).execute(&app.db_pool).await.unwrap();
+
+    let start = serde_json::json!({"location_id": shop, "note": "yearly count"});
+    let (status, _) = staff_call(
+        &app,
+        Method::POST,
+        "/admin/inventory/counts",
+        &customer_token,
+        Some(start.clone()),
+    )
+    .await;
+    assert_eq!(status, 403);
+    let (status, count) = staff_call(
+        &app,
+        Method::POST,
+        "/admin/inventory/counts",
+        &admin,
+        Some(start.clone()),
+    )
+    .await;
+    assert_eq!(status, 201, "{count}");
+    let id = count["id"].as_str().unwrap().to_string();
+    let (status, _) = staff_call(
+        &app,
+        Method::POST,
+        "/admin/inventory/counts",
+        &admin,
+        Some(start),
+    )
+    .await;
+    assert_eq!(status, 409, "one open count per shop");
+
+    // Three scans add one each, then a typed quantity replaces them
+    let lines = format!("/admin/inventory/counts/{id}/lines");
+    for _ in 0..3 {
+        let scan = serde_json::json!({"product_id": first, "quantity": 1, "mode": "add"});
+        assert_eq!(
+            staff_call(&app, Method::POST, &lines, &admin, Some(scan))
+                .await
+                .0,
+            200
+        );
+    }
+    let (_, after_scans) = staff_call(
+        &app,
+        Method::GET,
+        &format!("/admin/inventory/counts/{id}"),
+        &admin,
+        None,
+    )
+    .await;
+    assert_eq!(after_scans["lines"][0]["counted"], 3, "{after_scans}");
+    let set = |product: Uuid, quantity: i32| serde_json::json!({"product_id": product, "quantity": quantity, "mode": "set"});
+    staff_call(&app, Method::POST, &lines, &admin, Some(set(first, 9))).await;
+    staff_call(&app, Method::POST, &lines, &admin, Some(set(second, 1))).await;
+    let (status, _) = staff_call(&app, Method::POST, &lines, &admin, Some(set(first, -1))).await;
+    assert_eq!(status, 400);
+
+    // Differences against the shelf: 9 of 10, 1 of 5
+    let (_, open) = staff_call(
+        &app,
+        Method::GET,
+        &format!("/admin/inventory/counts/{id}"),
+        &admin,
+        None,
+    )
+    .await;
+    let line = |product: Uuid| {
+        open["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|l| l["product_id"] == product.to_string())
+            .cloned()
+            .unwrap()
+    };
+    assert_eq!(line(first)["expected"], 10, "{open}");
+    assert_eq!(line(first)["difference"], -1, "{open}");
+    assert_eq!(line(second)["difference"], -4, "{open}");
+
+    // 1 on the shelf while orders hold 3: refused, naming the product
+    let apply = format!("/admin/inventory/counts/{id}/apply");
+    let (status, refused) = staff_call(&app, Method::POST, &apply, &admin, None).await;
+    assert_eq!(status, 409, "{refused}");
+    assert!(
+        refused.to_string().contains(&second.to_string()),
+        "{refused}"
+    );
+    staff_call(&app, Method::POST, &lines, &admin, Some(set(second, 3))).await;
+    let (status, applied) = staff_call(&app, Method::POST, &apply, &admin, None).await;
+    assert_eq!(status, 200, "{applied}");
+    assert_eq!(applied["status"], "applied");
+    assert_eq!(
+        shop_stock(&app, first, shop).await,
+        (7, 2, 0),
+        "shelf 9 = 7 free + 2 reserved"
+    );
+    assert_eq!(shop_stock(&app, second, shop).await, (0, 3, 0));
+    let counted: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar(
+        "SELECT last_counted_at FROM inventory_levels WHERE product_id = $1 AND location_id = $2",
+    )
+    .bind(first)
+    .bind(shop)
+    .fetch_one(&app.db_pool)
+    .await
+    .unwrap();
+    assert!(counted.is_some());
+
+    // Closed: no more lines; a new count can start
+    assert_eq!(
+        staff_call(&app, Method::POST, &lines, &admin, Some(set(first, 1)))
+            .await
+            .0,
+        409
+    );
+    let (_, history) = staff_call(
+        &app,
+        Method::GET,
+        &format!("/admin/inventory/movements?product_id={first}"),
+        &admin,
+        None,
+    )
+    .await;
+    assert_eq!(history["movements"][0]["reason"], "count", "{history}");
+    let again = serde_json::json!({"location_id": shop});
+    let (status, next) = staff_call(
+        &app,
+        Method::POST,
+        "/admin/inventory/counts",
+        &admin,
+        Some(again),
+    )
+    .await;
+    assert_eq!(status, 201);
+    let next_id = next["id"].as_str().unwrap().to_string();
+    let (status, cancelled) = staff_call(
+        &app,
+        Method::POST,
+        &format!("/admin/inventory/counts/{next_id}/cancel"),
+        &admin,
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(cancelled["status"], "cancelled");
+
+    app.cleanup().await.ok();
+}
+
 /// POST a JSON body, optionally with a bearer token; returns the status and JSON body
 async fn post_json(
     app: &TestApp,

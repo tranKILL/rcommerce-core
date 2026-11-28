@@ -1,8 +1,11 @@
+pub mod counts;
+pub mod lookup;
 pub mod notification;
 pub mod reservation;
 pub mod service;
 pub mod stock_admin;
 pub mod tracking;
+pub mod transfers;
 
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
