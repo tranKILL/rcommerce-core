@@ -5,11 +5,16 @@
 //!
 //! The version is a hash of exactly these facts, so it changes when what an
 //! app stores changes, and not on every sale (stock changes touch
-//! `products.updated_at`).
+//! `products.updated_at`). Computing it reads every row, so the public
+//! route goes through [`VersionCache`].
+
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use rust_decimal::Decimal;
 use serde::Serialize;
 use sqlx::{FromRow, PgPool};
+use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use crate::{Error, Result};
@@ -68,11 +73,12 @@ const ITEMS: &str = "WITH items AS ( \
 /// The nil id stands for "no variant" in cursors and ordering
 const NO_VARIANT: Uuid = Uuid::nil();
 
-/// The catalogue's version in `locale`
+/// The catalogue's version in `locale` (each row's fields hashed in place:
+/// a record's text keeps NULLs apart from empty or moved values)
 pub async fn version(pool: &PgPool, locale: &str) -> Result<OfflineVersion> {
     Ok(sqlx::query_as(&format!(
-        "{ITEMS} SELECT COALESCE(md5(string_agg(concat_ws(chr(31), product_id, variant_id, sku, \
-                gtin, title, variant_title, price, currency, slug, image, category), chr(30) \
+        "{ITEMS} SELECT COALESCE(md5(string_agg(row(product_id, variant_id, sku, \
+                gtin, title, variant_title, price, currency, slug, image, category)::text, chr(30) \
                 ORDER BY product_id, COALESCE(variant_id, $2))), md5('')) AS version, \
                 COUNT(*) AS count FROM items"
     ))
@@ -80,6 +86,67 @@ pub async fn version(pool: &PgPool, locale: &str) -> Result<OfflineVersion> {
     .bind(NO_VARIANT)
     .fetch_one(pool)
     .await?)
+}
+
+/// A cached version is recomputed after this long even if the stamp did not
+/// move (the stamp misses some changes, such as a renamed category link)
+const VERSION_MAX_AGE: Duration = Duration::from_secs(600);
+
+/// What moves when the catalogue does, cheap to read (unlike the version,
+/// which reads and hashes every row): the newest edit and the row count of
+/// each table the items come from. Also whether `$1` has translations.
+const STAMP: &str = "SELECT concat_ws('|', \
+       (SELECT max(updated_at) FROM products), (SELECT count(*) FROM products), \
+       (SELECT max(updated_at) FROM product_variants), (SELECT count(*) FROM product_variants), \
+       (SELECT max(updated_at) FROM product_images), (SELECT count(*) FROM product_images), \
+       (SELECT max(updated_at) FROM product_translations), \
+       (SELECT count(*) FROM product_translations), \
+       (SELECT max(updated_at) FROM product_categories), \
+       (SELECT max(updated_at) FROM category_translations), \
+       (SELECT max(created_at) FROM product_category_relations), \
+       (SELECT count(*) FROM product_category_relations)), \
+     EXISTS (SELECT 1 FROM product_translations WHERE locale = $1) \
+       OR EXISTS (SELECT 1 FROM category_translations WHERE locale = $1)";
+
+/// The catalogue's versions per language, kept until the catalogue changes:
+/// the version is public, and computing it reads every row. Languages
+/// without translations show the base texts and share one entry, so the
+/// cache stays as small as the store's languages.
+#[derive(Default)]
+pub struct VersionCache {
+    entries: Mutex<HashMap<String, CachedVersion>>,
+}
+
+struct CachedVersion {
+    stamp: String,
+    at: Instant,
+    version: OfflineVersion,
+}
+
+impl VersionCache {
+    /// The catalogue's version in `locale`, computed again only when the
+    /// catalogue's stamp moved (or the entry is ten minutes old)
+    pub async fn version(&self, pool: &PgPool, locale: &str) -> Result<OfflineVersion> {
+        let (stamp, translated): (String, bool) =
+            sqlx::query_as(STAMP).bind(locale).fetch_one(pool).await?;
+        let key = if translated { locale } else { "" };
+        let mut entries = self.entries.lock().await;
+        if let Some(cached) = entries.get(key) {
+            if cached.stamp == stamp && cached.at.elapsed() < VERSION_MAX_AGE {
+                return Ok(cached.version.clone());
+            }
+        }
+        let fresh = version(pool, locale).await?;
+        entries.insert(
+            key.to_string(),
+            CachedVersion {
+                stamp,
+                at: Instant::now(),
+                version: fresh.clone(),
+            },
+        );
+        Ok(fresh)
+    }
 }
 
 /// Up to `limit` rows after the cursor `after` (from the previous page's `next`)

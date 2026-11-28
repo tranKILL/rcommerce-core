@@ -125,7 +125,8 @@ then a product. GTINs compare in their 13-digit form, so an 8, 12, 13 or
 - **Ship** takes the units out of the sender's free stock (`400` when it has
   too few of any line) and adds them to the receiver's `incoming`.
 - **Receive** `{"lines": [{"line_id": "…", "received": 7}]}`: lines not listed
-  arrived in full; `received` is 0 to the line's quantity. What arrived enters
+  arrived in full (`{}` when everything arrived; a body that does not parse is
+  refused); `received` is 0 to the line's quantity. What arrived enters
   the receiver's free stock and `incoming` drops by the shipped quantity; a
   shortfall stays visible on its line (`quantity` 8, `received` 7).
 - Each step is allowed once, in order (`409` otherwise): ship and cancel need an
@@ -147,14 +148,16 @@ then a product. GTINs compare in their 13-digit form, so an 8, 12, 13 or
 - **Lines** `{"product_id": "…", "variant_id": null, "quantity": 1, "mode": "add"}`:
   `add` adds the quantity (a scan adds 1; a negative number undoes scans,
   never below 0), `set` replaces it (0 to 1000000).
-- Each line shows `counted`, `expected` (on the books: free plus reserved,
-  since goods held for orders are still on the shelf), `reserved` and
-  `difference`. While the count is open, `expected` follows the books; once
-  applied, it keeps the figure the count was booked against.
-- **Apply** books every difference in one transaction (reason `count`,
-  movement `in` or `out`) and sets each level's `last_counted_at`. It is
-  refused (`409`, naming the lines) while a line holds fewer units than
-  orders reserve: sort those orders out, or recount, first.
+- Each line shows `counted`, `expected` (on the books when the line was last
+  counted: free plus reserved, since goods held for orders are still on the
+  shelf), `reserved` (now) and `difference` (`counted - expected`). Stock that
+  moves after an item was counted (a sale, a delivery) is therefore not taken
+  for a counting gain or loss.
+- **Apply** locks the counted items, books every difference on top of the
+  stock as it is then, in one transaction (reason `count`, movement `in` or
+  `out`), and sets each level's `last_counted_at`. It is refused (`409`,
+  naming the lines) while a line would leave fewer units than orders reserve:
+  sort those orders out, or recount, first.
 - Lines, apply and cancel need an `open` count (`409` otherwise).
 
 ## Movement history

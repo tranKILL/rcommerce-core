@@ -17,7 +17,8 @@ main category. No stock: exact stock stays behind `inventory:read`
 `version` is a hash of every row below in that language: it changes when a
 title, code, price, picture or category changes, and not on every sale. An app
 keeps the version it last stored and fetches the pages again only when it
-differs.
+differs. The server keeps each language's version until the catalogue changes
+(checked on each call, and at least every ten minutes).
 
 ## Pages
 

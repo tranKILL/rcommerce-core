@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
-use crate::inventory::stock_admin::{apply_change, MovementNote, StockKey};
+use crate::inventory::stock_admin::{apply_change, lock_key, lock_keys, MovementNote, StockKey};
 use crate::inventory::tracking::StockMovementType;
 use crate::{Error, Result};
 
@@ -199,7 +199,19 @@ impl Transfers {
         let mut tx = self.pool.begin().await?;
         let (number, from, to) = lock_in_state(&mut tx, id, "open").await?;
         let note = transfer_note(&number, actor);
-        for line in lines_of(&mut *tx, &[id]).await? {
+        let lines = lines_of(&mut *tx, &[id]).await?;
+        lock_keys(
+            &mut tx,
+            lines.iter().flat_map(|l| {
+                [from, to].map(|location_id| StockKey {
+                    product_id: l.product_id,
+                    variant_id: l.variant_id,
+                    location_id,
+                })
+            }),
+        )
+        .await?;
+        for line in lines {
             let out = StockKey {
                 product_id: line.product_id,
                 variant_id: line.variant_id,
@@ -241,6 +253,15 @@ impl Transfers {
         let note = transfer_note(&number, actor);
         let lines = lines_of(&mut *tx, &[id]).await?;
         let arrived = arrived_per_line(&lines, &input.lines)?;
+        lock_keys(
+            &mut tx,
+            lines.iter().map(|l| StockKey {
+                product_id: l.product_id,
+                variant_id: l.variant_id,
+                location_id: to,
+            }),
+        )
+        .await?;
         for line in &lines {
             let received = arrived[&line.id];
             let key = StockKey {
@@ -311,7 +332,13 @@ fn check_new(input: &NewTransfer) -> Result<BTreeMap<(Uuid, Option<Uuid>), i32>>
             return Err(Error::validation("each quantity is between 1 and 100000"));
         }
         let total: &mut i32 = lines.entry((line.product_id, line.variant_id)).or_default();
-        *total = total.saturating_add(line.quantity).min(MAX_QUANTITY);
+        *total += line.quantity;
+        if *total > MAX_QUANTITY {
+            return Err(Error::validation(format!(
+                "product {}: the lines of one item add up to at most 100000",
+                line.product_id
+            )));
+        }
     }
     Ok(lines)
 }
@@ -449,15 +476,7 @@ fn arrived_per_line(lines: &[TransferLine], given: &[ReceivedLine]) -> Result<BT
 /// Add `delta` to the units coming to a location (never below 0), under the
 /// same lock as other stock changes of the key
 async fn add_incoming(tx: &mut Transaction<'_, Postgres>, key: StockKey, delta: i32) -> Result<()> {
-    sqlx::query(
-        "SELECT pg_advisory_xact_lock(hashtext('rcommerce:stock:' || $1::text || ':' || \
-         COALESCE($2::text, '') || ':' || $3::text))",
-    )
-    .bind(key.product_id)
-    .bind(key.variant_id)
-    .bind(key.location_id)
-    .execute(&mut **tx)
-    .await?;
+    lock_key(tx, key).await?;
     let updated = sqlx::query(
         "UPDATE inventory_levels SET incoming_quantity = GREATEST(0, incoming_quantity + $4), \
          updated_at = NOW() WHERE id = (SELECT id FROM inventory_levels WHERE product_id = $1 \
@@ -514,6 +533,10 @@ mod tests {
         assert!(check_new(&transfer(a, b, vec![line(100_001)])).is_err());
         let merged = check_new(&transfer(a, b, vec![line(2), line(3)])).unwrap();
         assert_eq!(merged.values().copied().collect::<Vec<_>>(), vec![5]);
+        assert!(
+            check_new(&transfer(a, b, vec![line(60_000), line(50_000)])).is_err(),
+            "merged lines keep the limit"
+        );
     }
 
     #[test]

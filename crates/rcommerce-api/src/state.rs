@@ -170,6 +170,8 @@ pub struct AppState {
     /// Language of e-mails when neither the request, the customer nor the
     /// order names one, and of shop-operator e-mails
     pub email_locale: String,
+    /// Versions of the offline catalogue, kept until the catalogue changes
+    pub offline_versions: Arc<rcommerce_core::services::offline_catalogue::VersionCache>,
     /// Company (business customer) accounts
     pub companies: rcommerce_core::services::company_service::CompanyService,
     /// Negotiated prices of customer groups and companies
@@ -395,6 +397,7 @@ impl AppState {
             xero_client,
             branding,
             email_locale: rcommerce_core::notification::i18n::BASE_LOCALE.to_string(),
+            offline_versions: Arc::default(),
             companies: rcommerce_core::services::company_service::CompanyService::new(
                 pool.clone(),
                 Default::default(),

@@ -47,7 +47,10 @@ async fn version(
     Query(query): Query<VersionQuery>,
 ) -> Result<impl IntoResponse, Error> {
     let locale = locale(&state, query.lang.as_deref());
-    let version = offline_catalogue::version(state.db.pool(), &locale).await?;
+    let version = state
+        .offline_versions
+        .version(state.db.pool(), &locale)
+        .await?;
     Ok(([CACHE], Json(version)))
 }
 

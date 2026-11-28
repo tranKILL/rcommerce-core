@@ -10,6 +10,7 @@
 //! Each change locks its (product, variant, location) key with a transaction
 //! advisory lock: the unique index treats a NULL variant as distinct, so two
 //! first receipts of a simple product could otherwise insert two rows.
+//! Changes of several keys lock them all first, in one order ([`lock_keys`]).
 
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
@@ -194,8 +195,8 @@ pub async fn get_level(pool: &PgPool, id: Uuid) -> Result<Option<StockLevelRow>>
     Ok(row)
 }
 
-/// What a stock change applies to
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+/// What a stock change applies to (ordered, so several keys lock in one order)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
 pub struct StockKey {
     pub product_id: Uuid,
     pub variant_id: Option<Uuid>,
@@ -351,6 +352,16 @@ pub async fn apply_change(
     note: &MovementNote,
 ) -> Result<Uuid> {
     check_key(tx, key).await?;
+    lock_key(tx, key).await?;
+    let level_id = upsert_level(tx, key, quantity, note.cost_per_unit).await?;
+    update_totals(tx, key, quantity).await?;
+    record_movement(tx, key, quantity, movement, note).await?;
+    Ok(level_id)
+}
+
+/// Take the key's advisory lock until the transaction ends (taking it again
+/// in the same transaction is free)
+pub(crate) async fn lock_key(tx: &mut Transaction<'_, Postgres>, key: StockKey) -> Result<()> {
     sqlx::query(
         "SELECT pg_advisory_xact_lock(hashtext('rcommerce:stock:' || $1::text || ':' || \
          COALESCE($2::text, '') || ':' || $3::text))",
@@ -360,10 +371,30 @@ pub async fn apply_change(
     .bind(key.location_id)
     .execute(&mut **tx)
     .await?;
-    let level_id = upsert_level(tx, key, quantity, note.cost_per_unit).await?;
-    update_totals(tx, key, quantity).await?;
-    record_movement(tx, key, quantity, movement, note).await?;
-    Ok(level_id)
+    Ok(())
+}
+
+/// Lock every key, in key order, before reading the stock a change of
+/// several keys depends on: each key's advisory lock (other stock changes)
+/// and its level row (orders reserving stock lock that row). One order for
+/// everyone means two such changes cannot deadlock.
+pub async fn lock_keys(
+    tx: &mut Transaction<'_, Postgres>,
+    keys: impl IntoIterator<Item = StockKey>,
+) -> Result<()> {
+    let keys: std::collections::BTreeSet<StockKey> = keys.into_iter().collect();
+    for key in keys {
+        lock_key(tx, key).await?;
+        sqlx::query(
+            "SELECT 1 FROM inventory_levels WHERE product_id = $1 \n             AND variant_id IS NOT DISTINCT FROM $2 AND location_id = $3 FOR UPDATE",
+        )
+        .bind(key.product_id)
+        .bind(key.variant_id)
+        .bind(key.location_id)
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(())
 }
 
 /// The product, variant (of that product) and location must exist

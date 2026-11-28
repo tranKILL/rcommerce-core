@@ -1,16 +1,19 @@
 //! Stock counts: staff scan what is on the shelf at one location (one open
-//! count per location). While open, each line shows its difference against
-//! the books: free plus reserved stock, since goods reserved for orders are
-//! still on the shelf. Applying the count books every difference (reason
-//! `count`) in one transaction; it is refused while a line holds fewer units
-//! than orders reserve, which staff must sort out first.
+//! count per location). Each scan also notes what the books said at that
+//! moment: free plus reserved stock, since goods reserved for orders are still
+//! on the shelf. The line's difference is against that figure, so stock that
+//! moves after an item was counted (a sale, a delivery) is not mistaken for a
+//! counting gain or loss. Applying the count books every difference (reason
+//! `count`) in one transaction, with the items locked; it is refused while a
+//! line would leave fewer units than orders reserve, which staff must sort out
+//! first.
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
-use crate::inventory::stock_admin::{apply_change, MovementNote, StockKey};
+use crate::inventory::stock_admin::{apply_change, lock_keys, MovementNote, StockKey};
 use crate::inventory::tracking::StockMovementType;
 use crate::{Error, Result};
 
@@ -55,11 +58,13 @@ pub struct CountLine {
     pub title: String,
     pub variant_title: Option<String>,
     pub counted: i32,
-    /// Units on the books (free + reserved): now while open, at the time of
-    /// applying afterwards
+    /// Units on the books (free + reserved) when the line was last counted
     pub expected: i32,
     /// Units reserved for orders now
     pub reserved: i32,
+    /// Free units now (what applying the difference changes)
+    #[serde(skip_serializing)]
+    pub available: i32,
     pub difference: i32,
     pub counted_at: DateTime<Utc>,
 }
@@ -90,11 +95,12 @@ const HEAD: &str = "SELECT c.id, c.location_id, l.name AS location_name, c.statu
      c.created_by, c.created_at, c.closed_at \
      FROM stock_counts c JOIN inventory_locations l ON l.id = c.location_id";
 
-/// Lines with the books' figures (stored once applied)
+/// Lines with the books' figures at their last scan, and stock now
 const LINES: &str = "SELECT cl.id, cl.product_id, cl.variant_id, COALESCE(v.sku, p.sku) AS sku, \
      p.title, v.title AS variant_title, cl.counted, \
      COALESCE(cl.expected, lv.available_quantity + lv.reserved_quantity, 0) AS expected, \
      COALESCE(lv.reserved_quantity, 0) AS reserved, \
+     COALESCE(lv.available_quantity, 0) AS available, \
      cl.counted - COALESCE(cl.expected, lv.available_quantity + lv.reserved_quantity, 0) AS difference, \
      cl.counted_at \
      FROM stock_count_lines cl JOIN stock_counts c ON c.id = cl.count_id \
@@ -192,15 +198,21 @@ impl Counts {
     ) -> Result<CountLine> {
         check_quantity(input)?;
         let mut tx = self.pool.begin().await?;
-        lock_open(&mut tx, id).await?;
+        let location = lock_open(&mut tx, id).await?;
+        // `expected`: the books (free + reserved) at this scan
         let line: Option<Uuid> = sqlx::query_scalar(
-            "INSERT INTO stock_count_lines (count_id, product_id, variant_id, counted, counted_by) \
-             SELECT $1, p.id, $3, GREATEST($4, 0), $6 FROM products p WHERE p.id = $2 \
+            "INSERT INTO stock_count_lines (count_id, product_id, variant_id, counted, expected, counted_by) \
+             SELECT $1, p.id, $3, GREATEST($4, 0), \
+                    COALESCE((SELECT available_quantity + reserved_quantity FROM inventory_levels \
+                              WHERE product_id = p.id AND variant_id IS NOT DISTINCT FROM $3 \
+                                AND location_id = $8 ORDER BY created_at, id LIMIT 1), 0), $6 \
+             FROM products p WHERE p.id = $2 \
                AND ($3::uuid IS NULL OR EXISTS (SELECT 1 FROM product_variants v \
                     WHERE v.id = $3 AND v.product_id = p.id)) \
              ON CONFLICT (count_id, product_id, COALESCE(variant_id, '00000000-0000-0000-0000-000000000000'::uuid)) \
              DO UPDATE SET counted = CASE WHEN $5 THEN LEAST(GREATEST(stock_count_lines.counted + $4, 0), $7) \
                                           ELSE EXCLUDED.counted END, \
+                           expected = EXCLUDED.expected, \
                            counted_by = EXCLUDED.counted_by, counted_at = NOW() \
              RETURNING id",
         )
@@ -211,6 +223,7 @@ impl Counts {
         .bind(input.mode == CountMode::Add)
         .bind(actor)
         .bind(MAX_COUNTED)
+        .bind(location)
         .fetch_optional(&mut *tx)
         .await?;
         let line = line
@@ -224,11 +237,26 @@ impl Counts {
         Ok(found)
     }
 
-    /// Book every difference and close the count (409 while a line is below
-    /// what orders reserve, naming those lines)
+    /// Book every difference and close the count (409 while a line would
+    /// leave fewer units than orders reserve, naming those lines)
     pub async fn apply(&self, id: Uuid, actor: Uuid) -> Result<Count> {
         let mut tx = self.pool.begin().await?;
         let location = lock_open(&mut tx, id).await?;
+        let items: Vec<(Uuid, Option<Uuid>)> = sqlx::query_as(
+            "SELECT product_id, variant_id FROM stock_count_lines WHERE count_id = $1",
+        )
+        .bind(id)
+        .fetch_all(&mut *tx)
+        .await?;
+        lock_keys(
+            &mut tx,
+            items.into_iter().map(|(product_id, variant_id)| StockKey {
+                product_id,
+                variant_id,
+                location_id: location,
+            }),
+        )
+        .await?;
         let lines: Vec<CountLine> = sqlx::query_as(&format!("{LINES} ORDER BY p.title, cl.id"))
             .bind(id)
             .fetch_all(&mut *tx)
@@ -296,11 +324,12 @@ async fn lock_open(tx: &mut Transaction<'_, Postgres>, id: Uuid) -> Result<Uuid>
     Ok(location)
 }
 
-/// Lines counted below what orders reserve cannot be booked
+/// Lines whose difference would leave fewer units than orders reserve (free
+/// stock below zero) cannot be booked
 fn refuse_below_reserved(lines: &[CountLine]) -> Result<()> {
     let short: Vec<String> = lines
         .iter()
-        .filter(|l| l.counted < l.reserved)
+        .filter(|l| i64::from(l.available) + i64::from(l.difference) < 0)
         .map(|l| {
             format!(
                 "{} ({}): {} counted, {} reserved",
@@ -397,6 +426,7 @@ mod tests {
 
     #[test]
     fn lines_below_reserved_stock_are_named() {
+        // 5 on the books at the scan, `reserved` of them held for orders
         let line = |counted, reserved| CountLine {
             id: Uuid::new_v4(),
             product_id: Uuid::new_v4(),
@@ -407,6 +437,7 @@ mod tests {
             counted,
             expected: 5,
             reserved,
+            available: 5 - reserved,
             difference: counted - 5,
             counted_at: Utc::now(),
         };

@@ -8,7 +8,7 @@ use serde::Serialize;
 use sqlx::{FromRow, PgPool};
 use uuid::Uuid;
 
-use crate::services::pos::lookup::gtin13;
+use crate::services::pos::lookup::{gtin13, gtin13_sql};
 use crate::Result;
 
 /// A product or variant found by its code
@@ -64,16 +64,16 @@ pub async fn find(pool: &PgPool, code: &str) -> Result<Option<StockLookup>> {
 
 /// A variant first (its own GTIN or SKU), then a product; active ones first
 async fn item(pool: &PgPool, code: &str) -> Result<Option<CodeHit>> {
-    let hit = sqlx::query_as(
+    let hit = sqlx::query_as(&format!(
         "WITH found AS ( \
            SELECT v.product_id, v.id AS variant_id, v.title AS variant_title, v.sku, v.gtin, \
                   COALESCE(v.price, p.price) AS price, 0 AS rank \
            FROM product_variants v JOIN products p ON p.id = v.product_id \
-           WHERE v.is_active AND ((v.gtin IS NOT NULL AND lpad(v.gtin, 13, '0') = $1) \
+           WHERE v.is_active AND ((v.gtin IS NOT NULL AND {v_gtin} = $1) \
                  OR lower(v.sku) = lower($2)) \
            UNION ALL \
            SELECT p.id, NULL, NULL, p.sku, p.gtin, p.price, 1 FROM products p \
-           WHERE (p.gtin IS NOT NULL AND lpad(p.gtin, 13, '0') = $1) OR lower(p.sku) = lower($2)) \
+           WHERE (p.gtin IS NOT NULL AND {p_gtin} = $1) OR lower(p.sku) = lower($2)) \
          SELECT f.product_id, f.variant_id, p.title, f.variant_title, f.sku, f.gtin, f.price, \
                 p.is_active, \
                 (SELECT i.src FROM product_images i WHERE i.product_id = f.product_id \
@@ -81,7 +81,9 @@ async fn item(pool: &PgPool, code: &str) -> Result<Option<CodeHit>> {
                  LIMIT 1) AS image \
          FROM found f JOIN products p ON p.id = f.product_id \
          ORDER BY f.rank, p.is_active DESC LIMIT 1",
-    )
+        v_gtin = gtin13_sql("v.gtin"),
+        p_gtin = gtin13_sql("p.gtin"),
+    ))
     .bind(gtin13(code))
     .bind(code)
     .fetch_optional(pool)
@@ -90,7 +92,8 @@ async fn item(pool: &PgPool, code: &str) -> Result<Option<CodeHit>> {
 }
 
 /// Stock of a product (or variant) in every active location, zero where it
-/// has none; by location name
+/// has none; by location name (one row per location, as elsewhere: the
+/// first level row when a simple product has two)
 async fn stock_everywhere(
     pool: &PgPool,
     product: Uuid,
@@ -102,8 +105,10 @@ async fn stock_everywhere(
                 COALESCE(lv.reserved_quantity, 0) AS reserved, \
                 COALESCE(lv.incoming_quantity, 0) AS incoming, lv.last_counted_at \
          FROM inventory_locations l \
-         LEFT JOIN inventory_levels lv ON lv.location_id = l.id AND lv.product_id = $1 \
-              AND lv.variant_id IS NOT DISTINCT FROM $2 \
+         LEFT JOIN LATERAL (SELECT available_quantity, reserved_quantity, incoming_quantity, \
+                last_counted_at FROM inventory_levels \
+              WHERE location_id = l.id AND product_id = $1 \
+                AND variant_id IS NOT DISTINCT FROM $2 ORDER BY created_at, id LIMIT 1) lv ON true \
          WHERE l.is_active \
          ORDER BY l.name, l.code",
     )

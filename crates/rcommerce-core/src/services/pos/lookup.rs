@@ -86,6 +86,16 @@ pub fn gtin13(code: &str) -> Option<String> {
     }
 }
 
+/// SQL giving the GTIN stored in `column` in the 13-digit form [`gtin13`]
+/// gives a scanned code: a 14-digit GTIN-13 drops its leading 0, shorter ones
+/// are padded, anything else is NULL (never cut to 13 digits)
+pub(crate) fn gtin13_sql(column: &str) -> String {
+    format!(
+        "(CASE WHEN length({column}) = 14 AND left({column}, 1) = '0' THEN substr({column}, 2) \
+         WHEN length({column}) <= 13 THEN lpad({column}, 13, '0') END)"
+    )
+}
+
 /// Find what `code` names, with stock counted at `location`
 pub async fn lookup(pool: &PgPool, code: &str, location: Uuid) -> Result<Lookup> {
     let code = code.trim();
@@ -128,23 +138,25 @@ async fn card_holder(pool: &PgPool, card: &str) -> Result<Option<CustomerHit>> {
 /// A variant first (its own GTIN or SKU), then a product
 async fn product(pool: &PgPool, code: &str, location: Uuid) -> Result<Option<ProductHit>> {
     let gtin = gtin13(code);
-    let hit = sqlx::query_as(
+    let hit = sqlx::query_as(&format!(
         "WITH found AS ( \
            SELECT v.product_id, v.id AS variant_id, v.title AS variant_title, v.sku, v.gtin, \
                   COALESCE(v.price, p.price) AS price, 0 AS rank \
            FROM product_variants v JOIN products p ON p.id = v.product_id \
-           WHERE v.is_active AND ((v.gtin IS NOT NULL AND lpad(v.gtin, 13, '0') = $1) \
+           WHERE v.is_active AND ((v.gtin IS NOT NULL AND {v_gtin} = $1) \
                  OR lower(v.sku) = lower($2)) \
            UNION ALL \
            SELECT p.id, NULL, NULL, p.sku, p.gtin, p.price, 1 FROM products p \
-           WHERE (p.gtin IS NOT NULL AND lpad(p.gtin, 13, '0') = $1) OR lower(p.sku) = lower($2)) \
+           WHERE (p.gtin IS NOT NULL AND {p_gtin} = $1) OR lower(p.sku) = lower($2)) \
          SELECT f.product_id, f.variant_id, p.title, f.variant_title, f.sku, f.gtin, f.price, \
                 p.is_active, COALESCE((SELECT SUM(l.available_quantity) FROM inventory_levels l \
                   WHERE l.product_id = f.product_id AND l.location_id = $3 \
                     AND l.variant_id IS NOT DISTINCT FROM f.variant_id), 0)::bigint AS available \
          FROM found f JOIN products p ON p.id = f.product_id \
          ORDER BY f.rank, p.is_active DESC LIMIT 1",
-    )
+        v_gtin = gtin13_sql("v.gtin"),
+        p_gtin = gtin13_sql("p.gtin"),
+    ))
     .bind(gtin)
     .bind(code)
     .bind(location)

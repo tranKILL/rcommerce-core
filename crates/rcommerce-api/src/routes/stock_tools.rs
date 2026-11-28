@@ -119,14 +119,15 @@ async fn ship_transfer(
 }
 
 /// `POST /admin/inventory/transfers/:id/receive` `{"lines": [{line_id, received}]}`
+/// (`{}` when everything arrived). The body is required: one that does not
+/// parse is refused, never taken as "everything arrived".
 async fn receive_transfer(
     State(state): State<AppState>,
     Extension(auth): Extension<JwtAuth>,
     Path(id): Path<Uuid>,
-    body: Option<Json<ReceiveInput>>,
+    Json(input): Json<ReceiveInput>,
 ) -> ApiResult<Json<serde_json::Value>> {
     require(&auth, Action::Write)?;
-    let input = body.map(|Json(b)| b).unwrap_or_default();
     let transfer = transfers(&state)
         .receive(id, &input, auth.customer_id)
         .await?;

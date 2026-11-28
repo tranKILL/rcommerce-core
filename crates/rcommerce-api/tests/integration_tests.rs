@@ -3326,6 +3326,18 @@ async fn test_staff_lookup_and_transfers() {
     .await;
     assert_eq!(status, 404);
 
+    // A GTIN stored in its 14-digit form is found by its 13 digits
+    sqlx::query("UPDATE products SET gtin = $1 WHERE id = $2")
+        .bind(format!("0{gtin}"))
+        .bind(product)
+        .execute(&app.db_pool)
+        .await
+        .unwrap();
+    let path = format!("/admin/inventory/lookup?code={gtin}");
+    let (status, found) = staff_call(&app, Method::GET, &path, &admin, None).await;
+    assert_eq!(status, 200, "{found}");
+    assert_eq!(found["product"]["product_id"], product.to_string());
+
     // A transfer needs two different shops and positive quantities
     let transfer = |from: Uuid, to: Uuid, quantity: i32| {
         serde_json::json!({
@@ -3350,6 +3362,20 @@ async fn test_staff_lookup_and_transfers() {
     )
     .await;
     assert_eq!(status, 400);
+    // Lines of one item are added up, and the total keeps the line limit
+    let doubled = serde_json::json!({
+        "from_location_id": north, "to_location_id": south,
+        "lines": [{"product_id": product, "quantity": 60000},
+                  {"product_id": product, "quantity": 50000}]});
+    let (status, _) = staff_call(
+        &app,
+        Method::POST,
+        "/admin/inventory/transfers",
+        &admin,
+        Some(doubled),
+    )
+    .await;
+    assert_eq!(status, 400, "never cut down without a word");
     let (status, _) = staff_call(
         &app,
         Method::POST,
@@ -3442,6 +3468,22 @@ async fn test_staff_lookup_and_transfers() {
     let listed = incoming["transfers"].as_array().unwrap();
     assert!(listed.iter().any(|t| t["id"] == id.as_str()), "{incoming}");
     let line = shipped["lines"][0]["id"].as_str().unwrap().to_string();
+    // A body that does not parse is refused, never read as "all arrived"
+    let typo = serde_json::json!({"lines": [{"line_id": line, "recieved": 3}]});
+    let (status, _) = staff_call(
+        &app,
+        Method::POST,
+        &format!("/admin/inventory/transfers/{id}/receive"),
+        &admin,
+        Some(typo),
+    )
+    .await;
+    assert!(status == 400 || status == 422, "{status}");
+    assert_eq!(
+        shop_stock(&app, product, south).await,
+        (0, 0, 8),
+        "nothing received"
+    );
     let receive = serde_json::json!({"lines": [{"line_id": line, "received": 7}]});
     let (status, received) = staff_call(
         &app,
@@ -3616,13 +3658,26 @@ async fn test_stock_counts() {
         "{refused}"
     );
     staff_call(&app, Method::POST, &lines, &admin, Some(set(second, 3))).await;
+    // One unit of the first product leaves after its scan: the count books
+    // the difference found at the scan (-1), on top of that later change
+    let damaged = serde_json::json!({"product_id": first, "location_id": shop,
+        "quantity": -1, "reason": "damage"});
+    let (status, _) = staff_call(
+        &app,
+        Method::POST,
+        "/admin/inventory/adjustments",
+        &admin,
+        Some(damaged),
+    )
+    .await;
+    assert_eq!(status, 201);
     let (status, applied) = staff_call(&app, Method::POST, &apply, &admin, None).await;
     assert_eq!(status, 200, "{applied}");
     assert_eq!(applied["status"], "applied");
     assert_eq!(
         shop_stock(&app, first, shop).await,
-        (7, 2, 0),
-        "shelf 9 = 7 free + 2 reserved"
+        (6, 2, 0),
+        "9 counted, 1 gone since: shelf 8 = 6 free + 2 reserved"
     );
     assert_eq!(shop_stock(&app, second, shop).await, (0, 3, 0));
     let counted: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar(
