@@ -92,9 +92,14 @@ pub async fn version(pool: &PgPool, locale: &str) -> Result<OfflineVersion> {
 /// move (the stamp misses some changes, such as a renamed category link)
 const VERSION_MAX_AGE: Duration = Duration::from_secs(600);
 
+/// Within this long of its last check, a version is answered without any
+/// query (every stock movement touches `products.updated_at`, so the stamp
+/// moves with each sale: this bounds the recomputations too)
+const VERSION_MIN_AGE: Duration = Duration::from_secs(30);
+
 /// What moves when the catalogue does, cheap to read (unlike the version,
 /// which reads and hashes every row): the newest edit and the row count of
-/// each table the items come from. Also whether `$1` has translations.
+/// each table the items come from
 const STAMP: &str = "SELECT concat_ws('|', \
        (SELECT max(updated_at) FROM products), (SELECT count(*) FROM products), \
        (SELECT max(updated_at) FROM product_variants), (SELECT count(*) FROM product_variants), \
@@ -104,48 +109,103 @@ const STAMP: &str = "SELECT concat_ws('|', \
        (SELECT max(updated_at) FROM product_categories), \
        (SELECT max(updated_at) FROM category_translations), \
        (SELECT max(created_at) FROM product_category_relations), \
-       (SELECT count(*) FROM product_category_relations)), \
-     EXISTS (SELECT 1 FROM product_translations WHERE locale = $1) \
-       OR EXISTS (SELECT 1 FROM category_translations WHERE locale = $1)";
+       (SELECT count(*) FROM product_category_relations))";
+
+/// The languages with translations (any other shows the base texts)
+const TRANSLATED: &str = "SELECT DISTINCT locale FROM product_translations \
+     UNION SELECT DISTINCT locale FROM category_translations";
 
 /// The catalogue's versions per language, kept until the catalogue changes:
 /// the version is public, and computing it reads every row. Languages
 /// without translations show the base texts and share one entry, so the
 /// cache stays as small as the store's languages.
-#[derive(Default)]
 pub struct VersionCache {
-    entries: Mutex<HashMap<String, CachedVersion>>,
+    min_age: Duration,
+    inner: Mutex<Cached>,
+}
+
+#[derive(Default)]
+struct Cached {
+    translated: Option<(Instant, Vec<String>)>,
+    versions: HashMap<String, CachedVersion>,
 }
 
 struct CachedVersion {
     stamp: String,
-    at: Instant,
+    computed: Instant,
+    checked: Instant,
     version: OfflineVersion,
 }
 
+impl Default for VersionCache {
+    fn default() -> Self {
+        Self::with_min_age(VERSION_MIN_AGE)
+    }
+}
+
 impl VersionCache {
+    /// A cache that answers without any query within `min_age` of a check
+    /// (tests use zero, to see each change at once)
+    pub fn with_min_age(min_age: Duration) -> Self {
+        Self {
+            min_age,
+            inner: Mutex::new(Cached::default()),
+        }
+    }
+
     /// The catalogue's version in `locale`, computed again only when the
     /// catalogue's stamp moved (or the entry is ten minutes old)
     pub async fn version(&self, pool: &PgPool, locale: &str) -> Result<OfflineVersion> {
-        let (stamp, translated): (String, bool) =
-            sqlx::query_as(STAMP).bind(locale).fetch_one(pool).await?;
-        let key = if translated { locale } else { "" };
-        let mut entries = self.entries.lock().await;
-        if let Some(cached) = entries.get(key) {
-            if cached.stamp == stamp && cached.at.elapsed() < VERSION_MAX_AGE {
-                return Ok(cached.version.clone());
+        let mut cached = self.inner.lock().await;
+        let key = if self
+            .translated(&mut cached, pool)
+            .await?
+            .iter()
+            .any(|l| l == locale)
+        {
+            locale.to_string()
+        } else {
+            String::new()
+        };
+        if let Some(entry) = cached.versions.get_mut(&key) {
+            if entry.checked.elapsed() < self.min_age {
+                return Ok(entry.version.clone());
+            }
+        }
+        let stamp: String = sqlx::query_scalar(STAMP).fetch_one(pool).await?;
+        if let Some(entry) = cached.versions.get_mut(&key) {
+            if entry.stamp == stamp && entry.computed.elapsed() < VERSION_MAX_AGE {
+                entry.checked = Instant::now();
+                return Ok(entry.version.clone());
             }
         }
         let fresh = version(pool, locale).await?;
-        entries.insert(
-            key.to_string(),
-            CachedVersion {
-                stamp,
-                at: Instant::now(),
-                version: fresh.clone(),
-            },
-        );
+        let now = Instant::now();
+        let entry = CachedVersion {
+            stamp,
+            computed: now,
+            checked: now,
+            version: fresh.clone(),
+        };
+        cached.versions.insert(key, entry);
         Ok(fresh)
+    }
+
+    /// The languages with translations, read again after `min_age`
+    async fn translated<'a>(&self, cached: &'a mut Cached, pool: &PgPool) -> Result<&'a [String]> {
+        let stale = cached
+            .translated
+            .as_ref()
+            .map_or(true, |(at, _)| at.elapsed() >= self.min_age);
+        if stale {
+            let locales: Vec<String> = sqlx::query_scalar(TRANSLATED).fetch_all(pool).await?;
+            cached.translated = Some((Instant::now(), locales));
+        }
+        Ok(cached
+            .translated
+            .as_ref()
+            .map(|(_, locales)| locales.as_slice())
+            .unwrap_or_default())
     }
 }
 

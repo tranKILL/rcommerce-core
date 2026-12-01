@@ -3736,7 +3736,17 @@ async fn test_stock_counts() {
 #[tokio::test]
 #[ignore = "Requires PostgreSQL database with proper permissions"]
 async fn test_offline_catalogue() {
-    let app = TestApp::new().await.expect("Failed to create test app");
+    // A version cache that checks the catalogue on every call (the default
+    // answers from memory for 30 s), so the price change below shows at once
+    let app = TestApp::new_with(|state| {
+        state.offline_versions = std::sync::Arc::new(
+            rcommerce_core::services::offline_catalogue::VersionCache::with_min_age(
+                std::time::Duration::ZERO,
+            ),
+        )
+    })
+    .await
+    .expect("Failed to create test app");
     let mut ids = Vec::new();
     for title in ["Offline Cement", "Offline Sand", "Offline Gravel"] {
         ids.push(
