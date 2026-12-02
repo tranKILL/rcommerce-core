@@ -384,6 +384,11 @@ impl Migrator {
                 "transfers_and_counts",
                 include_str!("../../migrations/057_transfers_and_counts.sql"),
             ),
+            (
+                58,
+                "sign_in_attempts",
+                include_str!("../../migrations/058_sign_in_attempts.sql"),
+            ),
         ];
 
         for (version, name, sql) in migrations {

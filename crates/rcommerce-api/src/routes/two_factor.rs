@@ -28,10 +28,13 @@ use uuid::Uuid;
 use crate::middleware::{ClientIp, JwtAuth};
 use crate::routes::auth::{login_throttled, sign_in};
 use crate::routes::security_notice;
+use crate::routes::sign_in_watch::{self, Client};
 use crate::state::AppState;
 use rcommerce_core::config::StaffMfaPolicy;
 use rcommerce_core::models::Customer;
 use rcommerce_core::services::auth_session::{self, RevokeReason};
+use rcommerce_core::services::sign_in_log::Outcome;
+use rcommerce_core::services::sign_in_risk::{Assessment, Level};
 use rcommerce_core::services::two_factor::{
     self,
     challenge::{self, ChallengeKind},
@@ -62,6 +65,15 @@ fn ip_of(client_ip: Option<Extension<ClientIp>>) -> IpAddr {
     client_ip
         .map(|ext| ext.0.ip())
         .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED))
+}
+
+/// Who sends the request: its address, device token and browser
+fn client_of(
+    state: &AppState,
+    client_ip: Option<Extension<ClientIp>>,
+    headers: &HeaderMap,
+) -> Client {
+    Client::of(state, ip_of(client_ip), headers)
 }
 
 async fn customer(state: &AppState, id: Uuid) -> Result<Customer, Response> {
@@ -109,16 +121,48 @@ fn enrolment_methods(state: &AppState) -> Vec<&'static str> {
     methods
 }
 
+/// Refuse a high-risk sign-in of a staff member, whatever proof was given: it is
+/// recorded and the store's admins are alerted
+async fn refuse_risky_staff(
+    state: &AppState,
+    customer: &Customer,
+    client: &Client,
+    assessment: Option<&Assessment>,
+    recovery_code: bool,
+) -> Result<(), Response> {
+    let Some(assessment) = assessment.filter(|a| a.level == Level::High) else {
+        return Ok(());
+    };
+    let pool = state.db.pool();
+    if !two_factor::is_staff(pool, customer.id, &customer.role)
+        .await
+        .map_err(fail)?
+    {
+        return Ok(());
+    }
+    sign_in_watch::refuse(state, customer, client, assessment, recovery_code).await;
+    Err(step(
+        StatusCode::FORBIDDEN,
+        "sign_in_refused",
+        "This sign-in was blocked to protect the account: ask an administrator",
+        json!({}),
+    ))
+}
+
 /// After a correct password (and a verified e-mail): tokens, the second step, or
 /// (staff without a second factor) the setup token
 pub(crate) async fn after_password(
     state: &AppState,
     customer: Customer,
     remember_me: bool,
-    ip: IpAddr,
+    client: Client,
 ) -> Reply {
+    let ip = client.ip;
     let pool = state.db.pool();
     let factors = two_factor::factors(pool, customer.id).await.map_err(fail)?;
+    let assessment = sign_in_watch::policy_assessment(state, customer.id, &client, false).await;
+    refuse_risky_staff(state, &customer, &client, assessment.as_ref(), false).await?;
+    let high = assessment.as_ref().is_some_and(|a| a.level == Level::High);
     if factors.any() {
         let data = json!({ "remember_me": remember_me });
         let kind = ChallengeKind::SecondFactor;
@@ -131,6 +175,24 @@ pub(crate) async fn after_password(
             "second_factor_required",
             "Confirm your sign-in with your second factor",
             extra,
+        ));
+    }
+    if high && !sign_in_watch::can_email(state) {
+        // no way to send a code: the sign-in goes on, recorded as high risk
+        tracing::warn!(
+            "High-risk sign-in of {} let through: no e-mail is configured for its code",
+            customer.id
+        );
+    } else if high {
+        // a code e-mailed to the account stands in for the second factor it lacks
+        let id = sign_in_watch::start_email_code(state, &customer, &client, remember_me)
+            .await
+            .map_err(fail)?;
+        return Err(step(
+            StatusCode::FORBIDDEN,
+            "email_code_required",
+            "Confirm your sign-in with the code we e-mailed you",
+            json!({ "challenge": id }),
         ));
     }
     // No second step: the right password ends the sign-in, so its failures are cleared
@@ -152,7 +214,7 @@ pub(crate) async fn after_password(
             extra,
         ));
     }
-    finish(state, &customer, remember_me, &["pwd"], false, ip).await
+    finish(state, &customer, remember_me, &["pwd"], false, &client).await
 }
 
 /// Sign in and record it
@@ -162,14 +224,15 @@ async fn finish(
     remember_me: bool,
     methods: &[&str],
     mfa: bool,
-    ip: IpAddr,
+    client: &Client,
 ) -> Reply {
-    let tokens = sign_in(state, customer, remember_me, &SignedIn::now(methods, mfa))
+    let mut tokens = sign_in(state, customer, remember_me, &SignedIn::now(methods, mfa))
         .await
         .map_err(fail)?;
     let detail = json!({ "method": methods.join("+") });
-    let event = Event::own(customer.id, events::SIGN_IN, Some(ip), detail);
+    let event = Event::own(customer.id, events::SIGN_IN, Some(client.ip), detail);
     events::record_quietly(state.db.pool(), event).await;
+    tokens.device_token = Some(sign_in_watch::succeeded(state, customer, client, methods).await);
     Ok(Json(tokens).into_response())
 }
 
@@ -272,13 +335,22 @@ async fn check_once(
 pub async fn second_factor(
     State(state): State<AppState>,
     client_ip: Option<Extension<ClientIp>>,
+    headers: HeaderMap,
     Json(body): Json<SecondFactorRequest>,
 ) -> Reply {
-    let ip = ip_of(client_ip);
+    let client = client_of(&state, client_ip, &headers);
+    let ip = client.ip;
     let (customer, remember_me) = pending(&state, body.challenge, ip).await?;
     let code = body.code.as_deref();
     let recovery = body.recovery_code.as_deref();
+    if code.is_none() && recovery.is_some() {
+        // a recovery code raises the risk: judged again, from where it came, before
+        // the code is used up (a refused staff member keeps it)
+        let assessment = sign_in_watch::policy_assessment(&state, customer.id, &client, true).await;
+        refuse_risky_staff(&state, &customer, &client, assessment.as_ref(), true).await?;
+    }
     let Some(method) = check_code(&state, &customer, ip, code, recovery).await? else {
+        sign_in_watch::failed(&state, &customer, &client, Outcome::WrongSecondStep);
         return Err(wrong_step(&state, &customer, ip, "sign_in").await);
     };
     let pool = state.db.pool();
@@ -291,7 +363,74 @@ pub async fn second_factor(
         let event = Event::own(customer.id, events::RECOVERY_CODE_USED, Some(ip), json!({}));
         security_notice::record(&state, &customer, event).await;
     }
-    finish(&state, &customer, remember_me, &["pwd", method], true, ip).await
+    finish(
+        &state,
+        &customer,
+        remember_me,
+        &["pwd", method],
+        true,
+        &client,
+    )
+    .await
+}
+
+/// The code e-mailed for a high-risk sign-in
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EmailCodeRequest {
+    pub challenge: Uuid,
+    pub code: String,
+}
+
+/// `POST /auth/login/email-code`: the code e-mailed for a high-risk sign-in of an
+/// account without a second factor (5 tries, 10 minutes)
+pub async fn email_code(
+    State(state): State<AppState>,
+    client_ip: Option<Extension<ClientIp>>,
+    headers: HeaderMap,
+    Json(body): Json<EmailCodeRequest>,
+) -> Reply {
+    let client = client_of(&state, client_ip, &headers);
+    let pool = state.db.pool();
+    let kind = ChallengeKind::EmailCode;
+    let expired = || fail(Error::unauthorized("Sign-in expired; start again"));
+    let owner = challenge::owner(pool, body.challenge, kind)
+        .await
+        .map_err(fail)?
+        .ok_or_else(expired)?;
+    let customer = customer(&state, owner).await?;
+    // the throttle and the account's code count come before the challenge's tries
+    if let Err(retry_after) = state
+        .login_throttle
+        .check_attempt(client.ip, &customer.email)
+    {
+        return Err(login_throttled(retry_after));
+    }
+    code_attempt(&state, &customer, client.ip).await?;
+    let found = challenge::reserve(pool, body.challenge, kind)
+        .await
+        .map_err(fail)?
+        .ok_or_else(expired)?;
+    if !sign_in_watch::code_matches(&found.data, &body.code) {
+        sign_in_watch::failed(&state, &customer, &client, Outcome::WrongSecondStep);
+        return Err(wrong_step(&state, &customer, client.ip, "email_code").await);
+    }
+    lockout::succeeded(pool, customer.id).await.map_err(fail)?;
+    challenge::take(pool, body.challenge, kind)
+        .await
+        .map_err(fail)?
+        .ok_or_else(expired)?;
+    state.login_throttle.clear_pair(client.ip, &customer.email);
+    let remember_me = found.data["remember_me"].as_bool().unwrap_or(false);
+    finish(
+        &state,
+        &customer,
+        remember_me,
+        &["pwd", "email"],
+        false,
+        &client,
+    )
+    .await
 }
 
 fn passkeys_of(state: &AppState) -> Result<&passkeys::Passkeys, Response> {
@@ -344,9 +483,11 @@ pub struct PasskeyAnswer {
 pub async fn second_factor_passkey_verify(
     State(state): State<AppState>,
     client_ip: Option<Extension<ClientIp>>,
+    headers: HeaderMap,
     Json(body): Json<PasskeyAnswer>,
 ) -> Reply {
-    let ip = ip_of(client_ip);
+    let client = client_of(&state, client_ip, &headers);
+    let ip = client.ip;
     let id = body
         .challenge
         .ok_or_else(|| fail(Error::validation("challenge is required")))?;
@@ -357,6 +498,7 @@ pub async fn second_factor_passkey_verify(
         .finish_for(pool, customer.id, kind, body.state_id, &body.credential)
         .await;
     if verified.is_err() {
+        sign_in_watch::failed(&state, &customer, &client, Outcome::WrongSecondStep);
         return Err(wrong_step(&state, &customer, ip, "sign_in").await);
     }
     challenge::take(pool, id, ChallengeKind::SecondFactor)
@@ -364,7 +506,15 @@ pub async fn second_factor_passkey_verify(
         .map_err(fail)?
         .ok_or_else(|| fail(Error::unauthorized("Sign-in expired; start again")))?;
     state.login_throttle.clear_pair(ip, &customer.email);
-    finish(&state, &customer, remember_me, &["pwd", "hwk"], true, ip).await
+    finish(
+        &state,
+        &customer,
+        remember_me,
+        &["pwd", "hwk"],
+        true,
+        &client,
+    )
+    .await
 }
 
 /// `POST /auth/passkey/options`: sign in with a passkey, no e-mail typed. Every
@@ -383,9 +533,11 @@ pub async fn passkey_sign_in_options(State(state): State<AppState>) -> Reply {
 pub async fn passkey_sign_in_verify(
     State(state): State<AppState>,
     client_ip: Option<Extension<ClientIp>>,
+    headers: HeaderMap,
     Json(body): Json<PasskeyAnswer>,
 ) -> Reply {
-    let ip = ip_of(client_ip);
+    let client = client_of(&state, client_ip, &headers);
+    let ip = client.ip;
     if let Err(retry_after) = state.login_throttle.check_attempt(ip, "passkey") {
         return Err(login_throttled(retry_after));
     }
@@ -395,20 +547,22 @@ pub async fn passkey_sign_in_verify(
         .map_err(fail)?;
     let customer = customer(&state, customer_id).await?;
     state.login_throttle.clear_pair(ip, "passkey");
+    let assessment = sign_in_watch::policy_assessment(&state, customer.id, &client, false).await;
+    refuse_risky_staff(&state, &customer, &client, assessment.as_ref(), false).await?;
     finish(
         &state,
         &customer,
         body.remember_me,
         &["hwk", "user"],
         true,
-        ip,
+        &client,
     )
     .await
 }
 
 /// The bearer token of a settings or re-verification request: an access token of a
 /// live session, or (settings only) a setup token
-async fn bearer(
+pub(crate) async fn bearer(
     state: &AppState,
     headers: &HeaderMap,
     setup_allowed: bool,
@@ -506,8 +660,9 @@ async fn after_adding(
     customer: &Customer,
     had_factor: bool,
     method: &str,
-    ip: IpAddr,
+    client: &Client,
 ) -> Result<Value, Response> {
+    let ip = client.ip;
     let pool = state.db.pool();
     let mut reply = json!({});
     if had_factor {
@@ -521,15 +676,19 @@ async fn after_adding(
         .map_err(fail)?;
     let remember_me = claims.permissions.iter().any(|p| p == "remember_me");
     let how = SignedIn::now(&["pwd", method], true);
-    let tokens = sign_in(state, customer, remember_me, &how)
+    let mut tokens = sign_in(state, customer, remember_me, &how)
         .await
         .map_err(fail)?;
-    reply["session"] = json!(tokens);
     if claims.token_type == TokenType::MfaSetup {
+        // the sign-in the setup token was waiting for: recorded like any other
         let detail = json!({ "method": format!("pwd+{method}") });
         let event = Event::own(customer.id, events::SIGN_IN, Some(ip), detail);
         events::record_quietly(pool, event).await;
+        let methods = ["pwd", method];
+        tokens.device_token =
+            Some(sign_in_watch::succeeded(state, customer, client, &methods).await);
     }
+    reply["session"] = json!(tokens);
     Ok(reply)
 }
 
@@ -581,7 +740,8 @@ pub async fn totp_confirm(
     let pool = state.db.pool();
     let had = two_factor::factors(pool, customer.id).await.map_err(fail)?;
     setup_still_open(&claims, &had)?;
-    let ip = ip_of(client_ip);
+    let client = client_of(&state, client_ip, &headers);
+    let ip = client.ip;
     code_attempt(&state, &customer, ip).await?;
     let right = totp::check(pool, key, customer.id, &body.code, true)
         .await
@@ -597,7 +757,7 @@ pub async fn totp_confirm(
     lockout::succeeded(pool, customer.id).await.map_err(fail)?;
     let event = Event::own(customer.id, events::TOTP_ADDED, Some(ip), json!({}));
     security_notice::record(&state, &customer, event).await;
-    let reply = after_adding(&state, &claims, &customer, had.any(), "otp", ip).await?;
+    let reply = after_adding(&state, &claims, &customer, had.any(), "otp", &client).await?;
     Ok(Json(reply).into_response())
 }
 
@@ -683,11 +843,11 @@ pub async fn passkey_add_verify(
         .finish_registration(pool, customer.id, body.state_id, &body.credential, &name)
         .await
         .map_err(fail)?;
-    let ip = ip_of(client_ip);
+    let client = client_of(&state, client_ip, &headers);
     let detail = json!({ "credential_id": added.id });
-    let event = Event::own(customer.id, events::PASSKEY_ADDED, Some(ip), detail);
+    let event = Event::own(customer.id, events::PASSKEY_ADDED, Some(client.ip), detail);
     security_notice::record(&state, &customer, event).await;
-    let mut reply = after_adding(&state, &claims, &customer, had.any(), "hwk", ip).await?;
+    let mut reply = after_adding(&state, &claims, &customer, had.any(), "hwk", &client).await?;
     reply["passkey"] = json!(added);
     Ok(Json(reply).into_response())
 }
@@ -949,6 +1109,7 @@ pub(crate) async fn no_store(mut response: Response) -> Response {
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/auth/login/second-factor", post(second_factor))
+        .route("/auth/login/email-code", post(email_code))
         .route(
             "/auth/login/second-factor/passkey/options",
             post(second_factor_passkey_options),

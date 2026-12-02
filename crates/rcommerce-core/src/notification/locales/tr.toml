@@ -344,6 +344,87 @@ Artık giriş yapamıyorsanız {{ support_email }} adresine yazın.
 {{ company_name }}
 '''
 
+[new_sign_in]
+subject = "Hesabınızda yeni giriş"
+intro = "Merhaba {{ customer_name }}, {{ company_name }} hesabınıza az önce genellikle kullanmadığınız bir cihazdan veya yerden giriş yapıldı."
+when = "Ne zaman"
+where = "Nerede"
+device = "Tarayıcı veya uygulama"
+if_you = "Giriş yapan sizseniz bir şey yapmanız gerekmez."
+not_you_title = "Siz değil miydiniz?"
+not_you = "Şifrenizi başka biri biliyor olabilir. Bu bağlantı tüm oturumlarınızı kapatır ve yeni bir şifre seçmenizi ister."
+not_you_button = "Bu ben değildim"
+review = "Son girişleriniz:"
+button = "Güvenlik ayarlarını aç"
+unknown_place = "Bilinmeyen yer"
+unknown_device = "Bilinmeyen tarayıcı"
+heading = "Hesabınızda yeni giriş"
+text = '''
+Merhaba {{ customer_name }}, {{ company_name }} hesabınıza az önce genellikle kullanmadığınız bir cihazdan veya yerden giriş yapıldı.
+
+Ne zaman: {{ when }}
+Nerede: {{ place }} ({{ ip }})
+Tarayıcı veya uygulama: {{ device }}
+
+Giriş yapan sizseniz bir şey yapmanız gerekmez.
+
+Siz değil miydiniz? Şifrenizi başka biri biliyor olabilir. Bu bağlantı tüm oturumlarınızı kapatır ve yeni bir şifre seçmenizi ister.
+{{ not_me_url }}
+
+Son girişleriniz: {{ security_url }}
+
+{{ company_name }}
+'''
+
+[sign_in_code]
+subject = "Giriş kodunuz"
+heading = "Siz olduğunuzu doğrulayın"
+intro = "Merhaba {{ customer_name }}, biri {{ company_name }} hesabınıza genellikle kullanmadığınız bir cihazdan veya yerden giriş yapıyor. Bu sizseniz girişi tamamlamak için bu kodu girin."
+code_label = "Giriş kodu"
+expires = "Kod bir kez ve 10 dakika boyunca geçerlidir."
+where = "Nerede"
+device = "Tarayıcı veya uygulama"
+not_you_title = "Siz değil misiniz?"
+not_you = "Bu kodu kimseyle paylaşmayın. Şifrenizi başka biri biliyor olabilir: hesabınızdan değiştirin."
+text = '''
+Merhaba {{ customer_name }}, biri {{ company_name }} hesabınıza genellikle kullanmadığınız bir cihazdan veya yerden giriş yapıyor. Bu sizseniz girişi tamamlamak için bu kodu girin.
+
+{{ code }}
+
+Kod bir kez ve 10 dakika boyunca geçerlidir.
+
+Nerede: {{ place }} ({{ ip }})
+Tarayıcı veya uygulama: {{ device }}
+
+Siz değil misiniz? Bu kodu kimseyle paylaşmayın. Şifrenizi başka biri biliyor olabilir: hesabınızdan değiştirin.
+
+{{ company_name }}
+'''
+
+[staff_sign_in_refused]
+subject = "Personel girişi reddedildi: {{ staff_email }}"
+heading = "Bir personel girişi reddedildi"
+intro = "{{ company_name }} bünyesindeki bir personel hesabına yapılan giriş çok riskli göründüğü için, şifre doğru olmasına rağmen reddedildi."
+staff = "Personel"
+when = "Ne zaman"
+where = "Nerede"
+device = "Tarayıcı veya uygulama"
+reasons = "Tetiklenen kontroller"
+action = "Giriş yapan bu kişi değilse şifresini başka biri biliyor: şifreyi sıfırlayın ve yönetim panelinden oturumlarını kapatın. Bu kişiyse (seyahatte, yeni telefon) her zamanki bir yerden yeniden giriş yapabilir."
+text = '''
+{{ company_name }} bünyesindeki bir personel hesabına yapılan giriş çok riskli göründüğü için, şifre doğru olmasına rağmen reddedildi.
+
+Personel: {{ staff_name }} <{{ staff_email }}>
+Ne zaman: {{ when }}
+Nerede: {{ place }} ({{ ip }})
+Tarayıcı veya uygulama: {{ device }}
+Tetiklenen kontroller: {{ reasons }}
+
+Giriş yapan bu kişi değilse şifresini başka biri biliyor: şifreyi sıfırlayın ve yönetim panelinden oturumlarını kapatın. Bu kişiyse (seyahatte, yeni telefon) her zamanki bir yerden yeniden giriş yapabilir.
+
+{{ company_name }}
+'''
+
 [stock_alert]
 subject = "Yeniden stokta: {{ product_name }}"
 heading = "Yeniden stokta"

@@ -114,6 +114,10 @@ pub enum RevokeReason {
     SecondFactorRequired,
     /// The account added a second factor: sessions opened without one end
     SecondFactorAdded,
+    /// The owner said a sign-in was not theirs ("This wasn't me")
+    SignInDisowned,
+    /// The owner signed out everywhere else, from another session
+    SignedOutElsewhere,
 }
 
 impl RevokeReason {
@@ -126,6 +130,8 @@ impl RevokeReason {
             RevokeReason::FactorsReset => "factors_reset",
             RevokeReason::SecondFactorRequired => "second_factor_required",
             RevokeReason::SecondFactorAdded => "second_factor_added",
+            RevokeReason::SignInDisowned => "sign_in_disowned",
+            RevokeReason::SignedOutElsewhere => "signed_out_elsewhere",
         }
     }
 }
@@ -252,6 +258,29 @@ pub async fn revoke_without_mfa(
          WHERE customer_id = $1 AND NOT mfa AND revoked_at IS NULL AND expires_at > NOW()",
     )
     .bind(customer_id)
+    .bind(reason.as_str())
+    .execute(pool)
+    .await?;
+    end_setups(pool, customer_id).await?;
+    forget(None, customer_id);
+    Ok(done.rows_affected())
+}
+
+/// End every live session of `customer_id` but `keep`, and its setup tokens; returns
+/// how many sessions were ended
+pub async fn revoke_others(
+    pool: &PgPool,
+    customer_id: Uuid,
+    keep: Uuid,
+    reason: RevokeReason,
+) -> Result<u64> {
+    forget(None, customer_id);
+    let done = sqlx::query(
+        "UPDATE auth_sessions SET revoked_at = NOW(), revoked_reason = $3 \
+         WHERE customer_id = $1 AND id <> $2 AND revoked_at IS NULL AND expires_at > NOW()",
+    )
+    .bind(customer_id)
+    .bind(keep)
     .bind(reason.as_str())
     .execute(pool)
     .await?;

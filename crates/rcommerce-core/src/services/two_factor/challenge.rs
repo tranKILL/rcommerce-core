@@ -28,6 +28,9 @@ pub enum ChallengeKind {
     /// A setup token (staff adding a first factor, 15 minutes): it works while this
     /// row lives, and ending the account's sessions deletes it
     Setup,
+    /// The code e-mailed for a high-risk sign-in of an account without a second
+    /// factor (10 minutes)
+    EmailCode,
 }
 
 impl ChallengeKind {
@@ -40,6 +43,7 @@ impl ChallengeKind {
             ChallengeKind::PasskeySecondFactor => "passkey_second_factor",
             ChallengeKind::PasskeyReauth => "passkey_reauth",
             ChallengeKind::Setup => "setup",
+            ChallengeKind::EmailCode => "email_code",
         }
     }
 
@@ -47,6 +51,7 @@ impl ChallengeKind {
     pub fn lifetime(self) -> Duration {
         match self {
             ChallengeKind::Setup => Duration::minutes(15),
+            ChallengeKind::EmailCode => Duration::minutes(10),
             _ => Duration::minutes(5),
         }
     }
@@ -108,6 +113,29 @@ pub async fn is_open(
     Ok(open)
 }
 
+/// Delete the account's live challenges of `kind` (a new one replaces them)
+pub async fn drop_all(pool: &PgPool, customer_id: Uuid, kind: ChallengeKind) -> Result<u64> {
+    let done = sqlx::query("DELETE FROM auth_challenges WHERE customer_id = $1 AND kind = $2")
+        .bind(customer_id)
+        .bind(kind.as_str())
+        .execute(pool)
+        .await?;
+    Ok(done.rows_affected())
+}
+
+/// The account a live challenge of `kind` belongs to, without counting an attempt
+pub async fn owner(pool: &PgPool, id: Uuid, kind: ChallengeKind) -> Result<Option<Uuid>> {
+    let found: Option<Option<Uuid>> = sqlx::query_scalar(
+        "SELECT customer_id FROM auth_challenges \
+         WHERE id = $1 AND kind = $2 AND expires_at > NOW()",
+    )
+    .bind(id)
+    .bind(kind.as_str())
+    .fetch_optional(pool)
+    .await?;
+    Ok(found.flatten())
+}
+
 /// Count an attempt on the live challenge `id` of `kind` and return it, before the
 /// answer is checked: parallel answers each use one of its [`MAX_ATTEMPTS`]
 pub async fn reserve(pool: &PgPool, id: Uuid, kind: ChallengeKind) -> Result<Option<Challenge>> {
@@ -152,6 +180,8 @@ mod tests {
             ChallengeKind::PasskeyRegistration,
             ChallengeKind::PasskeySecondFactor,
             ChallengeKind::PasskeyReauth,
+            ChallengeKind::Setup,
+            ChallengeKind::EmailCode,
         ] {
             assert!(kind.as_str().len() <= 32);
             assert!(kind.lifetime() <= Duration::minutes(15));

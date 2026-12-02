@@ -62,7 +62,7 @@ static SENT: OnceLock<Mutex<HashMap<(Uuid, String), Instant>>> = OnceLock::new()
 
 /// Whether no notice of `kind` went to `customer_id` in the last [`QUIET`] (and note
 /// this one)
-fn first_in_a_while(customer_id: Uuid, kind: &str) -> bool {
+pub(crate) fn first_in_a_while(customer_id: Uuid, kind: &str) -> bool {
     let Ok(mut sent) = SENT.get_or_init(Mutex::default).lock() else {
         return true;
     };
@@ -85,7 +85,7 @@ fn first_in_a_while(customer_id: Uuid, kind: &str) -> bool {
 /// characters. The account's holder writes the name, and whoever holds the account
 /// must not be able to put a message (or a link) into the owner's security notice.
 /// The e-mail address when nothing is left.
-fn greeting(first_name: &str, last_name: &str, email: &str) -> String {
+pub(crate) fn greeting(first_name: &str, last_name: &str, email: &str) -> String {
     let kept: String = format!("{first_name} {last_name}")
         .chars()
         .filter(|c| c.is_alphabetic() || matches!(c, ' ' | '-' | '\''))

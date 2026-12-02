@@ -84,6 +84,9 @@ impl NotificationTemplate {
             "welcome_html" => Ok(Self::welcome_html()),
             "password_reset_html" => Ok(Self::password_reset_html()),
             "security_notice_html" => Ok(Self::security_notice_html()),
+            "new_sign_in_html" => Ok(Self::new_sign_in_html()),
+            "sign_in_code_html" => Ok(Self::sign_in_code_html()),
+            "staff_sign_in_refused_html" => Ok(Self::staff_sign_in_refused_html()),
             "stock_alert_html" => Ok(Self::stock_alert_html()),
             "cart_reminder_html" => Ok(Self::cart_reminder_html()),
             "verify_email_html" => Ok(Self::verify_email_html()),
@@ -177,6 +180,11 @@ impl NotificationTemplate {
             "password_reset.html" => Ok(include_str!("templates/password_reset.html").to_string()),
             "security_notice.html" => {
                 Ok(include_str!("templates/security_notice.html").to_string())
+            }
+            "new_sign_in.html" => Ok(include_str!("templates/new_sign_in.html").to_string()),
+            "sign_in_code.html" => Ok(include_str!("templates/sign_in_code.html").to_string()),
+            "staff_sign_in_refused.html" => {
+                Ok(include_str!("templates/staff_sign_in_refused.html").to_string())
             }
             "stock_alert.html" => Ok(include_str!("templates/stock_alert.html").to_string()),
             "cart_reminder.html" => Ok(include_str!("templates/cart_reminder.html").to_string()),
@@ -822,6 +830,83 @@ Questions? {{ contact_support_url }}
                 "security_url".to_string(),
                 "company_name".to_string(),
                 "support_email".to_string(),
+            ],
+        }
+    }
+
+    /// Tell an account's owner about a sign-in unlike their earlier ones, with a
+    /// "This wasn't me" link
+    fn new_sign_in_html() -> Self {
+        Self {
+            id: "new_sign_in_html".to_string(),
+            name: "New Sign-in HTML".to_string(),
+            subject: "{{ t.subject }}".to_string(),
+            body: "{{ t.text }}".to_string(),
+            html_body: Some(
+                Self::load_html_template("new_sign_in.html")
+                    .unwrap_or_else(|_| Self::get_default_html_template()),
+            ),
+            locale: i18n::BASE_LOCALE.to_string(),
+            channel: crate::notification::NotificationChannel::Email,
+            variables: vec![
+                "customer_name".to_string(),
+                "when".to_string(),
+                "place".to_string(),
+                "ip".to_string(),
+                "device".to_string(),
+                "not_me_url".to_string(),
+                "security_url".to_string(),
+                "company_name".to_string(),
+            ],
+        }
+    }
+
+    /// The one-time code that confirms a high-risk sign-in
+    fn sign_in_code_html() -> Self {
+        Self {
+            id: "sign_in_code_html".to_string(),
+            name: "Sign-in Code HTML".to_string(),
+            subject: "{{ t.subject }}".to_string(),
+            body: "{{ t.text }}".to_string(),
+            html_body: Some(
+                Self::load_html_template("sign_in_code.html")
+                    .unwrap_or_else(|_| Self::get_default_html_template()),
+            ),
+            locale: i18n::BASE_LOCALE.to_string(),
+            channel: crate::notification::NotificationChannel::Email,
+            variables: vec![
+                "customer_name".to_string(),
+                "code".to_string(),
+                "place".to_string(),
+                "ip".to_string(),
+                "device".to_string(),
+                "company_name".to_string(),
+            ],
+        }
+    }
+
+    /// Tell the store's admins that a staff sign-in was refused for its risk
+    fn staff_sign_in_refused_html() -> Self {
+        Self {
+            id: "staff_sign_in_refused_html".to_string(),
+            name: "Staff Sign-in Refused HTML".to_string(),
+            subject: "{{ t.subject }}".to_string(),
+            body: "{{ t.text }}".to_string(),
+            html_body: Some(
+                Self::load_html_template("staff_sign_in_refused.html")
+                    .unwrap_or_else(|_| Self::get_default_html_template()),
+            ),
+            locale: i18n::BASE_LOCALE.to_string(),
+            channel: crate::notification::NotificationChannel::Email,
+            variables: vec![
+                "staff_name".to_string(),
+                "staff_email".to_string(),
+                "when".to_string(),
+                "place".to_string(),
+                "ip".to_string(),
+                "device".to_string(),
+                "reasons".to_string(),
+                "company_name".to_string(),
             ],
         }
     }

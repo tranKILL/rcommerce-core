@@ -50,7 +50,7 @@ rate_limit_burst = 200
 enabled = true
 allowed_origins = ["*"]    # or specific origins: ["https://store.com"]
 allowed_methods = ["GET", "POST", "PUT", "PATCH", "DELETE"]
-allowed_headers = ["Content-Type", "Authorization"]
+allowed_headers = ["Content-Type", "Authorization", "X-Requested-With", "X-Device-Token"]
 expose_headers = ["X-Request-ID", "X-Rate-Limit-Remaining"]
 allow_credentials = true
 max_age = "1h"
@@ -459,6 +459,26 @@ rp_id = "example.com"        # registrable domain shared by the storefront and b
                              # unset = no passkeys
 rp_name = "My Store"         # name in the browser's passkey dialogs
 origins = ["https://www.example.com", "https://admin.example.com"]
+
+# Suspicious sign-ins (see docs/api/25-suspicious-sign-ins.md)
+[security.suspicious_login]
+mode = "act"                 # "monitor": record and score only; "off": record nothing
+geoip_path = "/var/lib/rcommerce/dbip-city-lite.mmdb"   # unset = places unknown
+geoip_auto_update = true     # download DB-IP Lite City when missing or a month old
+medium = 40                  # from this total the owner is e-mailed
+high = 70                    # from this total: extra step (customers), refused (staff)
+new_device = 25              # each check's score; 0 turns the check off
+new_ip = 10
+new_country = 30
+impossible_travel = 50
+max_speed_kmh = 1000.0
+country_not_allowed = 40
+allowed_countries = []       # ISO codes, e.g. ["BE", "NL", "FR"]; empty = any country
+countries_in_an_hour = 40
+countries_per_hour = 3
+failures_before = 20         # failed attempts in the 15 minutes before
+failures_count = 3
+recovery_code = 20
 
 # CORS settings (duplicate of server.cors for clarity)
 [security.cors]

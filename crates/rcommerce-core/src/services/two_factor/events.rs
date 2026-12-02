@@ -33,6 +33,9 @@ pub const FACTORS_RESET: &str = "factors_reset";
 pub const REAUTHENTICATED: &str = "reauthenticated";
 /// The password was changed or reset (`detail.how`: change or reset)
 pub const PASSWORD_CHANGED: &str = "password_changed";
+/// The owner used the "This wasn't me" link of a risky sign-in: every session
+/// ended and the password must be reset (`detail.attempt`)
+pub const SIGN_IN_DISOWNED: &str = "sign_in_disowned";
 /// A staff member exported the marketing e-mail list (`detail.audience`, `lang`,
 /// `rows`)
 pub const MARKETING_EXPORT: &str = "marketing_export";

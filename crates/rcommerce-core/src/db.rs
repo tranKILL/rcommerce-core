@@ -20,6 +20,8 @@ pub mod job_names {
     pub const PEPPOL_DELIVERY: &str = "peppol_delivery";
     /// Deletion of carts nobody touched for months (background loop)
     pub const CART_CLEANUP: &str = "cart_cleanup";
+    pub const SIGN_IN_TIDY: &str = "sign_in_tidy";
+    pub const GEOIP_UPDATE: &str = "geoip_update";
     /// Stock alerts whose stock arrived (background loop)
     pub const STOCK_ALERTS: &str = "stock_alerts";
     /// Web orders sent to the shop that prepares them (background loop)

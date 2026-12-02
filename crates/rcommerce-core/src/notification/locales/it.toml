@@ -344,6 +344,87 @@ Se non riesci più ad accedere, scrivi a {{ support_email }}.
 {{ company_name }}
 '''
 
+[new_sign_in]
+subject = "Nuovo accesso al tuo account"
+intro = "Ciao {{ customer_name }}, qualcuno ha appena effettuato l'accesso al tuo account su {{ company_name }} da un dispositivo o un luogo che di solito non usi."
+when = "Quando"
+where = "Dove"
+device = "Browser o app"
+if_you = "Se sei stato tu, non devi fare nulla."
+not_you_title = "Non sei stato tu?"
+not_you = "Qualcuno potrebbe conoscere la tua password. Questo link ti disconnette ovunque e ti chiede di scegliere una nuova password."
+not_you_button = "Non sono stato io"
+review = "I tuoi accessi recenti:"
+button = "Apri le impostazioni di sicurezza"
+unknown_place = "Luogo sconosciuto"
+unknown_device = "Browser sconosciuto"
+heading = "Nuovo accesso al tuo account"
+text = '''
+Ciao {{ customer_name }}, qualcuno ha appena effettuato l'accesso al tuo account su {{ company_name }} da un dispositivo o un luogo che di solito non usi.
+
+Quando: {{ when }}
+Dove: {{ place }} ({{ ip }})
+Browser o app: {{ device }}
+
+Se sei stato tu, non devi fare nulla.
+
+Non sei stato tu? Qualcuno potrebbe conoscere la tua password. Questo link ti disconnette ovunque e ti chiede di scegliere una nuova password.
+{{ not_me_url }}
+
+I tuoi accessi recenti: {{ security_url }}
+
+{{ company_name }}
+'''
+
+[sign_in_code]
+subject = "Il tuo codice di accesso"
+heading = "Conferma che sei tu"
+intro = "Ciao {{ customer_name }}, qualcuno sta accedendo al tuo account su {{ company_name }} da un dispositivo o un luogo che di solito non usi. Se sei tu, inserisci questo codice per completare l'accesso."
+code_label = "Codice di accesso"
+expires = "Il codice vale una sola volta, per 10 minuti."
+where = "Dove"
+device = "Browser o app"
+not_you_title = "Non sei tu?"
+not_you = "Non condividere questo codice con nessuno. Qualcuno potrebbe conoscere la tua password: cambiala nel tuo account."
+text = '''
+Ciao {{ customer_name }}, qualcuno sta accedendo al tuo account su {{ company_name }} da un dispositivo o un luogo che di solito non usi. Se sei tu, inserisci questo codice per completare l'accesso.
+
+{{ code }}
+
+Il codice vale una sola volta, per 10 minuti.
+
+Dove: {{ place }} ({{ ip }})
+Browser o app: {{ device }}
+
+Non sei tu? Non condividere questo codice con nessuno. Qualcuno potrebbe conoscere la tua password: cambiala nel tuo account.
+
+{{ company_name }}
+'''
+
+[staff_sign_in_refused]
+subject = "Accesso del personale rifiutato: {{ staff_email }}"
+heading = "Un accesso del personale è stato rifiutato"
+intro = "Un accesso a un account del personale su {{ company_name }} sembrava troppo rischioso ed è stato rifiutato, anche se la password era corretta."
+staff = "Membro del personale"
+when = "Quando"
+where = "Dove"
+device = "Browser o app"
+reasons = "Controlli scattati"
+action = "Se non era questa persona, qualcuno conosce la sua password: reimpostala e chiudi le sue sessioni nel back office. Se era lei (in viaggio, telefono nuovo), può accedere di nuovo da un luogo abituale."
+text = '''
+Un accesso a un account del personale su {{ company_name }} sembrava troppo rischioso ed è stato rifiutato, anche se la password era corretta.
+
+Membro del personale: {{ staff_name }} <{{ staff_email }}>
+Quando: {{ when }}
+Dove: {{ place }} ({{ ip }})
+Browser o app: {{ device }}
+Controlli scattati: {{ reasons }}
+
+Se non era questa persona, qualcuno conosce la sua password: reimpostala e chiudi le sue sessioni nel back office. Se era lei (in viaggio, telefono nuovo), può accedere di nuovo da un luogo abituale.
+
+{{ company_name }}
+'''
+
 [stock_alert]
 subject = "Di nuovo disponibile: {{ product_name }}"
 heading = "Di nuovo disponibile"

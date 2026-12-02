@@ -460,7 +460,8 @@ impl EmailChannel {
         use std::fs::File;
         use std::io::Write;
 
-        let timestamp = Utc::now().format("%Y%m%d_%H%M%S");
+        // nanoseconds: two e-mails to one address within a second keep both files
+        let timestamp = Utc::now().format("%Y%m%d_%H%M%S_%f");
         let filename = format!(
             "{}_{}.eml",
             timestamp,

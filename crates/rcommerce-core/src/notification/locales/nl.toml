@@ -344,6 +344,87 @@ Kunt u zich niet meer aanmelden? Schrijf dan naar {{ support_email }}.
 {{ company_name }}
 '''
 
+[new_sign_in]
+subject = "Nieuwe aanmelding op uw account"
+intro = "Beste {{ customer_name }}, er is zojuist aangemeld op uw account bij {{ company_name }} vanaf een toestel of plaats die u gewoonlijk niet gebruikt."
+when = "Wanneer"
+where = "Waar"
+device = "Browser of app"
+if_you = "Was u dit zelf? Dan hoeft u niets te doen."
+not_you_title = "Was u dit niet?"
+not_you = "Iemand kent misschien uw wachtwoord. Met deze link wordt u overal afgemeld en kiest u een nieuw wachtwoord."
+not_you_button = "Dit was ik niet"
+review = "Uw recente aanmeldingen:"
+button = "Beveiligingsinstellingen openen"
+unknown_place = "Onbekende plaats"
+unknown_device = "Onbekende browser"
+heading = "Nieuwe aanmelding op uw account"
+text = '''
+Beste {{ customer_name }}, er is zojuist aangemeld op uw account bij {{ company_name }} vanaf een toestel of plaats die u gewoonlijk niet gebruikt.
+
+Wanneer: {{ when }}
+Waar: {{ place }} ({{ ip }})
+Browser of app: {{ device }}
+
+Was u dit zelf? Dan hoeft u niets te doen.
+
+Was u dit niet? Iemand kent misschien uw wachtwoord. Met deze link wordt u overal afgemeld en kiest u een nieuw wachtwoord.
+{{ not_me_url }}
+
+Uw recente aanmeldingen: {{ security_url }}
+
+{{ company_name }}
+'''
+
+[sign_in_code]
+subject = "Uw aanmeldcode"
+heading = "Bevestig dat u het bent"
+intro = "Beste {{ customer_name }}, iemand meldt zich aan op uw account bij {{ company_name }} vanaf een toestel of plaats die u gewoonlijk niet gebruikt. Bent u het zelf? Vul dan deze code in."
+code_label = "Aanmeldcode"
+expires = "De code werkt één keer, 10 minuten lang."
+where = "Waar"
+device = "Browser of app"
+not_you_title = "Bent u het niet?"
+not_you = "Geef deze code aan niemand. Iemand kent misschien uw wachtwoord: wijzig het in uw account."
+text = '''
+Beste {{ customer_name }}, iemand meldt zich aan op uw account bij {{ company_name }} vanaf een toestel of plaats die u gewoonlijk niet gebruikt. Bent u het zelf? Vul dan deze code in.
+
+{{ code }}
+
+De code werkt één keer, 10 minuten lang.
+
+Waar: {{ place }} ({{ ip }})
+Browser of app: {{ device }}
+
+Bent u het niet? Geef deze code aan niemand. Iemand kent misschien uw wachtwoord: wijzig het in uw account.
+
+{{ company_name }}
+'''
+
+[staff_sign_in_refused]
+subject = "Aanmelding van personeelslid geweigerd: {{ staff_email }}"
+heading = "Een aanmelding van het personeel is geweigerd"
+intro = "Een aanmelding op een personeelsaccount bij {{ company_name }} leek te riskant en is geweigerd, hoewel het wachtwoord juist was."
+staff = "Personeelslid"
+when = "Wanneer"
+where = "Waar"
+device = "Browser of app"
+reasons = "Controles die aansloegen"
+action = "Was het deze persoon niet? Dan kent iemand het wachtwoord: stel het opnieuw in en beëindig de sessies in de backoffice. Was het wel deze persoon (op reis, nieuwe telefoon)? Dan kan die zich opnieuw aanmelden vanaf een gewone plaats."
+text = '''
+Een aanmelding op een personeelsaccount bij {{ company_name }} leek te riskant en is geweigerd, hoewel het wachtwoord juist was.
+
+Personeelslid: {{ staff_name }} <{{ staff_email }}>
+Wanneer: {{ when }}
+Waar: {{ place }} ({{ ip }})
+Browser of app: {{ device }}
+Controles die aansloegen: {{ reasons }}
+
+Was het deze persoon niet? Dan kent iemand het wachtwoord: stel het opnieuw in en beëindig de sessies in de backoffice. Was het wel deze persoon (op reis, nieuwe telefoon)? Dan kan die zich opnieuw aanmelden vanaf een gewone plaats.
+
+{{ company_name }}
+'''
+
 [stock_alert]
 subject = "Weer op voorraad: {{ product_name }}"
 heading = "Weer op voorraad"

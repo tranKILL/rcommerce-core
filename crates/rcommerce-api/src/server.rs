@@ -97,6 +97,7 @@ pub async fn build_app(config: &Config) -> Result<Router> {
         let app_state = create_app_state(config).await?;
         spawn_abandoned_order_sweeper(config, &app_state);
         spawn_cart_cleanup(config, &app_state);
+        spawn_sign_in_tidy(&app_state);
         spawn_stock_alerts(&app_state);
         spawn_cart_reminders(&app_state);
         spawn_shop_order_notices(&app_state);
@@ -138,6 +139,7 @@ async fn build_multi_store_router(
         let app_state = create_app_state(&store.config).await?;
         spawn_abandoned_order_sweeper(&store.config, &app_state);
         spawn_cart_cleanup(&store.config, &app_state);
+        spawn_sign_in_tidy(&app_state);
         spawn_stock_alerts(&app_state);
         spawn_cart_reminders(&app_state);
         spawn_shop_order_notices(&app_state);
@@ -303,6 +305,7 @@ async fn run_tls_server(config: Config) -> Result<()> {
     let app_state = create_app_state(&config).await?;
     spawn_abandoned_order_sweeper(&config, &app_state);
     spawn_cart_cleanup(&config, &app_state);
+    spawn_sign_in_tidy(&app_state);
     spawn_stock_alerts(&app_state);
     spawn_cart_reminders(&app_state);
     spawn_shop_order_notices(&app_state);
@@ -1160,6 +1163,20 @@ async fn create_app_state(config: &Config) -> Result<AppState> {
     app_state.branding.pdf_logo = pdf_logo(config);
     app_state.branding.address_lines = config.invoicing.seller.address_lines();
     app_state.branding.issues_invoices = config.invoicing.enabled;
+    let suspicious = &config.security.suspicious_login;
+    if let Some(path) = &suspicious.geoip_path {
+        // stores sharing a file share one copy in memory and one refresh
+        let (file, first) = rcommerce_core::services::geoip::GeoIpFile::shared(path);
+        app_state.places = file.clone();
+        if first {
+            spawn_geoip_refresh(file, suspicious.geoip_auto_update, &app_state);
+        }
+    } else if suspicious.mode == rcommerce_core::config::SuspiciousLoginMode::Act {
+        warn!(
+            "No GeoIP database ([security.suspicious_login] geoip_path): the place \
+             checks are off, so few sign-ins can reach the high-risk score"
+        );
+    }
     Ok(app_state)
 }
 
@@ -1391,6 +1408,54 @@ fn spawn_cart_cleanup(config: &Config, app_state: &AppState) {
                 ),
                 Ok(_) => {}
                 Err(e) => warn!("cart cleanup failed: {}", e),
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(24 * 3600)).await;
+        }
+    });
+}
+
+/// Keep the GeoIP database current: daily, download DB-IP Lite when the file is
+/// missing or a month old (`auto_update`), and read it again when it changed
+fn spawn_geoip_refresh(
+    file: Arc<rcommerce_core::services::geoip::GeoIpFile>,
+    auto_update: bool,
+    app_state: &AppState,
+) {
+    use rcommerce_core::services::geoip;
+    let db = app_state.db.clone();
+    tokio::spawn(async move {
+        loop {
+            if auto_update && geoip::is_older_than(file.path(), 32) {
+                let run = geoip::download_dbip_lite(file.path());
+                match run_exclusive(db.pool(), job_names::GEOIP_UPDATE, run).await {
+                    Ok(Some(url)) => info!("GeoIP database downloaded from {}", url),
+                    Ok(None) => {}
+                    Err(e) => warn!("GeoIP database not downloaded: {}", e),
+                }
+            }
+            // reading the file takes a while: off the async workers
+            let reload = file.clone();
+            let _ = tokio::task::spawn_blocking(move || reload.reload_if_changed()).await;
+            tokio::time::sleep(std::time::Duration::from_secs(24 * 3600)).await;
+        }
+    });
+}
+
+/// Tidy the sign-in log daily (first run after 5 minutes): addresses shortened after
+/// 30 days, attempts deleted after 90
+fn spawn_sign_in_tidy(app_state: &AppState) {
+    let db = app_state.db.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(300)).await;
+        loop {
+            let run = rcommerce_core::services::sign_in_log::tidy(db.pool());
+            match run_exclusive(db.pool(), job_names::SIGN_IN_TIDY, run).await {
+                Ok(Some((deleted, shortened))) if deleted + shortened > 0 => info!(
+                    "sign-in log: {} attempt(s) deleted, {} address(es) shortened",
+                    deleted, shortened
+                ),
+                Ok(_) => {}
+                Err(e) => warn!("sign-in log tidy-up failed: {}", e),
             }
             tokio::time::sleep(std::time::Duration::from_secs(24 * 3600)).await;
         }
@@ -1832,6 +1897,8 @@ pub fn api_routes(app_state: AppState) -> Router<AppState> {
         )
         // Second step of a sign-in, passkeys, re-verification, second-factor settings
         .merge(crate::routes::two_factor::router())
+        // The "This wasn't me" link of risky sign-ins
+        .merge(crate::routes::sign_in_watch::router())
         // The unsubscribe link of commercial e-mails
         .merge(crate::routes::marketing::router())
         // Public cart operations: guest cart creation and cart access/modification
@@ -1896,6 +1963,8 @@ pub fn api_routes(app_state: AppState) -> Router<AppState> {
         .merge(crate::routes::push::protected_router())
         // The customer's choice about commercial e-mails, with its history
         .merge(crate::routes::marketing::protected_router())
+        // The account's recent sign-ins
+        .merge(crate::routes::sign_in_watch::protected_router())
         .route_layer(middleware::from_fn_with_state(
             app_state.clone(),
             auth_middleware,
@@ -1928,6 +1997,8 @@ pub fn api_routes(app_state: AppState) -> Router<AppState> {
         .merge(crate::routes::inventory_admin_router())
         .merge(crate::routes::stock_tools::admin_router())
         .merge(crate::routes::two_factor::admin_router())
+        // Staff sign-ins and the store's high-risk attempts
+        .merge(crate::routes::sign_in_watch::admin_router())
         .merge(crate::routes::marketing::admin_router())
         .merge(crate::routes::cart_reminders::admin_router())
         .merge(crate::routes::shop_orders::admin_router())

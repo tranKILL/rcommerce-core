@@ -358,6 +358,94 @@ impl EmailNotificationFactory {
         Self::create_notification(recipient_email, &template, vars, branding)
     }
 
+    /// Tell an account's owner about a sign-in unlike their earlier ones: when,
+    /// where (`place`, `ip`), from which browser or app (`device`), with a
+    /// "This wasn't me" link (`not_me_url`)
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_sign_in(
+        recipient_email: &str,
+        customer_name: &str,
+        when: &str,
+        place: &str,
+        ip: &str,
+        device: &str,
+        not_me_url: &str,
+        security_url: &str,
+        branding: &crate::config::BrandingConfig,
+        locale: &str,
+    ) -> Result<Notification> {
+        let template = NotificationTemplate::load_localized("new_sign_in_html", locale)?;
+        let mut vars = TemplateVariables::new();
+        vars.insert("customer_name", customer_name);
+        vars.insert("when", when);
+        vars.insert("place", place);
+        vars.insert("ip", ip);
+        vars.insert("device", device);
+        vars.insert("not_me_url", not_me_url);
+        vars.insert("security_url", security_url);
+        vars.insert("company_name", &branding.name);
+        vars.insert("support_email", &branding.support_email);
+        vars.insert("accent_color", &branding.accent_color);
+        Self::create_notification(recipient_email, &template, vars, branding)
+    }
+
+    /// The one-time `code` that confirms a high-risk sign-in from `place` (`ip`)
+    /// with `device`
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign_in_code(
+        recipient_email: &str,
+        customer_name: &str,
+        code: &str,
+        place: &str,
+        ip: &str,
+        device: &str,
+        branding: &crate::config::BrandingConfig,
+        locale: &str,
+    ) -> Result<Notification> {
+        let template = NotificationTemplate::load_localized("sign_in_code_html", locale)?;
+        let mut vars = TemplateVariables::new();
+        vars.insert("customer_name", customer_name);
+        vars.insert("code", code);
+        vars.insert("place", place);
+        vars.insert("ip", ip);
+        vars.insert("device", device);
+        vars.insert("company_name", &branding.name);
+        vars.insert("support_email", &branding.support_email);
+        vars.insert("accent_color", &branding.accent_color);
+        Self::create_notification(recipient_email, &template, vars, branding)
+    }
+
+    /// Tell the store's admins (`recipient_email`) that a sign-in of a staff member
+    /// was refused for its risk: when, where, from which browser, and the checks
+    /// that fired (`reasons`)
+    #[allow(clippy::too_many_arguments)]
+    pub fn staff_sign_in_refused(
+        recipient_email: &str,
+        staff_name: &str,
+        staff_email: &str,
+        when: &str,
+        place: &str,
+        ip: &str,
+        device: &str,
+        reasons: &str,
+        branding: &crate::config::BrandingConfig,
+        locale: &str,
+    ) -> Result<Notification> {
+        let template = NotificationTemplate::load_localized("staff_sign_in_refused_html", locale)?;
+        let mut vars = TemplateVariables::new();
+        vars.insert("staff_name", staff_name);
+        vars.insert("staff_email", staff_email);
+        vars.insert("when", when);
+        vars.insert("place", place);
+        vars.insert("ip", ip);
+        vars.insert("device", device);
+        vars.insert("reasons", reasons);
+        vars.insert("company_name", &branding.name);
+        vars.insert("support_email", &branding.support_email);
+        vars.insert("accent_color", &branding.accent_color);
+        Self::create_notification(recipient_email, &template, vars, branding)
+    }
+
     /// Tell a customer that a product they asked about is in stock at a branch
     /// (`location_name`), at least `quantity` of it
     #[allow(clippy::too_many_arguments)]

@@ -38,6 +38,9 @@ pub struct LoginResponse {
     pub token_type: String,
     pub expires_in: i64,
     pub customer: CustomerInfo,
+    /// The token to send in `X-Device-Token` at the next sign-in from this device
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_token: Option<String>,
 }
 
 /// Customer info in auth responses
@@ -274,6 +277,7 @@ fn credentials_within_bounds(email: &str, password: &str) -> bool {
 pub async fn login(
     State(state): State<AppState>,
     client_ip: Option<axum::Extension<ClientIp>>,
+    headers: axum::http::HeaderMap,
     Json(payload): Json<LoginRequest>,
 ) -> Result<Response, Response> {
     // The client IP was resolved (trusted-proxy aware) by client_ip
@@ -329,7 +333,10 @@ pub async fn login(
         .verify_password(&payload.password, &password_hash)
         .map_err(|e| e.into_response())?;
 
+    let client = crate::routes::sign_in_watch::Client::of(&state, ip, &headers);
     if !valid {
+        let outcome = rcommerce_core::services::sign_in_log::Outcome::WrongPassword;
+        crate::routes::sign_in_watch::failed(&state, &customer, &client, outcome);
         return Err(unauthorized());
     }
 
@@ -372,7 +379,7 @@ pub async fn login(
     }
 
     // Tokens, or the second step (accounts with a second factor, staff without one)
-    crate::routes::two_factor::after_password(&state, customer, payload.remember_me, ip).await
+    crate::routes::two_factor::after_password(&state, customer, payload.remember_me, client).await
 }
 
 /// Open a session and give the tokens of a successful sign-in; `how` records the
@@ -403,6 +410,7 @@ pub(crate) async fn sign_in(
             first_name: customer.first_name.clone(),
             last_name: customer.last_name.clone(),
         },
+        device_token: None,
     })
 }
 

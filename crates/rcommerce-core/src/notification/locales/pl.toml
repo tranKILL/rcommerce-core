@@ -344,6 +344,87 @@ Jeśli nie możesz się już zalogować, napisz na {{ support_email }}.
 {{ company_name }}
 '''
 
+[new_sign_in]
+subject = "Nowe logowanie do Twojego konta"
+intro = "Dzień dobry, {{ customer_name }}! Ktoś właśnie zalogował się do Twojego konta w {{ company_name }} z urządzenia lub miejsca, z którego zwykle nie korzystasz."
+when = "Kiedy"
+where = "Gdzie"
+device = "Przeglądarka lub aplikacja"
+if_you = "Jeśli to Ty, nic nie musisz robić."
+not_you_title = "To nie Ty?"
+not_you = "Ktoś może znać Twoje hasło. Ten link wyloguje Cię wszędzie i poprosi o wybranie nowego hasła."
+not_you_button = "To nie ja"
+review = "Twoje ostatnie logowania:"
+button = "Otwórz ustawienia bezpieczeństwa"
+unknown_place = "Nieznane miejsce"
+unknown_device = "Nieznana przeglądarka"
+heading = "Nowe logowanie do Twojego konta"
+text = '''
+Dzień dobry, {{ customer_name }}! Ktoś właśnie zalogował się do Twojego konta w {{ company_name }} z urządzenia lub miejsca, z którego zwykle nie korzystasz.
+
+Kiedy: {{ when }}
+Gdzie: {{ place }} ({{ ip }})
+Przeglądarka lub aplikacja: {{ device }}
+
+Jeśli to Ty, nic nie musisz robić.
+
+To nie Ty? Ktoś może znać Twoje hasło. Ten link wyloguje Cię wszędzie i poprosi o wybranie nowego hasła.
+{{ not_me_url }}
+
+Twoje ostatnie logowania: {{ security_url }}
+
+{{ company_name }}
+'''
+
+[sign_in_code]
+subject = "Twój kod logowania"
+heading = "Potwierdź, że to Ty"
+intro = "Dzień dobry, {{ customer_name }}! Ktoś loguje się do Twojego konta w {{ company_name }} z urządzenia lub miejsca, z którego zwykle nie korzystasz. Jeśli to Ty, wpisz ten kod."
+code_label = "Kod logowania"
+expires = "Kod działa raz, przez 10 minut."
+where = "Gdzie"
+device = "Przeglądarka lub aplikacja"
+not_you_title = "To nie Ty?"
+not_you = "Nie podawaj tego kodu nikomu. Ktoś może znać Twoje hasło: zmień je na swoim koncie."
+text = '''
+Dzień dobry, {{ customer_name }}! Ktoś loguje się do Twojego konta w {{ company_name }} z urządzenia lub miejsca, z którego zwykle nie korzystasz. Jeśli to Ty, wpisz ten kod.
+
+{{ code }}
+
+Kod działa raz, przez 10 minut.
+
+Gdzie: {{ place }} ({{ ip }})
+Przeglądarka lub aplikacja: {{ device }}
+
+To nie Ty? Nie podawaj tego kodu nikomu. Ktoś może znać Twoje hasło: zmień je na swoim koncie.
+
+{{ company_name }}
+'''
+
+[staff_sign_in_refused]
+subject = "Odrzucono logowanie pracownika: {{ staff_email }}"
+heading = "Odrzucono logowanie pracownika"
+intro = "Logowanie do konta pracownika w {{ company_name }} wyglądało na zbyt ryzykowne i zostało odrzucone, mimo poprawnego hasła."
+staff = "Pracownik"
+when = "Kiedy"
+where = "Gdzie"
+device = "Przeglądarka lub aplikacja"
+reasons = "Kontrole, które zadziałały"
+action = "Jeśli to nie była ta osoba, ktoś zna jej hasło: zresetuj je i zakończ jej sesje w panelu. Jeśli to była ona (w podróży, nowy telefon), może zalogować się ponownie ze zwykłego miejsca."
+text = '''
+Logowanie do konta pracownika w {{ company_name }} wyglądało na zbyt ryzykowne i zostało odrzucone, mimo poprawnego hasła.
+
+Pracownik: {{ staff_name }} <{{ staff_email }}>
+Kiedy: {{ when }}
+Gdzie: {{ place }} ({{ ip }})
+Przeglądarka lub aplikacja: {{ device }}
+Kontrole, które zadziałały: {{ reasons }}
+
+Jeśli to nie była ta osoba, ktoś zna jej hasło: zresetuj je i zakończ jej sesje w panelu. Jeśli to była ona (w podróży, nowy telefon), może zalogować się ponownie ze zwykłego miejsca.
+
+{{ company_name }}
+'''
+
 [stock_alert]
 subject = "Znów dostępne: {{ product_name }}"
 heading = "Znów dostępne"

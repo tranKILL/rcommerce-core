@@ -345,6 +345,87 @@ If you can no longer sign in, write to {{ support_email }}.
 {{ company_name }}
 '''
 
+[new_sign_in]
+subject = "New sign-in to your account"
+intro = "Hi {{ customer_name }}, someone just signed in to your account at {{ company_name }} from a device or place it does not usually use."
+when = "When"
+where = "Where"
+device = "Browser or app"
+if_you = "If this was you, there is nothing to do."
+not_you_title = "Wasn't you?"
+not_you = "Someone may know your password. This link signs you out everywhere and asks you to choose a new password."
+not_you_button = "This wasn't me"
+review = "Your recent sign-ins:"
+button = "Open security settings"
+unknown_place = "Unknown place"
+unknown_device = "Unknown browser"
+heading = "New sign-in to your account"
+text = '''
+Hi {{ customer_name }}, someone just signed in to your account at {{ company_name }} from a device or place it does not usually use.
+
+When: {{ when }}
+Where: {{ place }} ({{ ip }})
+Browser or app: {{ device }}
+
+If this was you, there is nothing to do.
+
+Wasn't you? Someone may know your password. This link signs you out everywhere and asks you to choose a new password.
+{{ not_me_url }}
+
+Your recent sign-ins: {{ security_url }}
+
+{{ company_name }}
+'''
+
+[sign_in_code]
+subject = "Your sign-in code"
+heading = "Confirm it's you"
+intro = "Hi {{ customer_name }}, someone is signing in to your account at {{ company_name }} from a device or place it does not usually use. If it is you, enter this code to finish."
+code_label = "Sign-in code"
+expires = "The code works once, for 10 minutes."
+where = "Where"
+device = "Browser or app"
+not_you_title = "Wasn't you?"
+not_you = "Do not share this code with anyone. Someone may know your password: change it in your account."
+text = '''
+Hi {{ customer_name }}, someone is signing in to your account at {{ company_name }} from a device or place it does not usually use. If it is you, enter this code to finish.
+
+{{ code }}
+
+The code works once, for 10 minutes.
+
+Where: {{ place }} ({{ ip }})
+Browser or app: {{ device }}
+
+Wasn't you? Do not share this code with anyone. Someone may know your password: change it in your account.
+
+{{ company_name }}
+'''
+
+[staff_sign_in_refused]
+subject = "Staff sign-in refused: {{ staff_email }}"
+heading = "A staff sign-in was refused"
+intro = "A sign-in to a staff account at {{ company_name }} looked too risky and was refused, although the password was right."
+staff = "Staff member"
+when = "When"
+where = "Where"
+device = "Browser or app"
+reasons = "Checks that fired"
+action = "If it was not them, someone knows their password: reset it and end their sessions in the back office. If it was them (travelling, a new phone), they can sign in again from a usual place."
+text = '''
+A sign-in to a staff account at {{ company_name }} looked too risky and was refused, although the password was right.
+
+Staff member: {{ staff_name }} <{{ staff_email }}>
+When: {{ when }}
+Where: {{ place }} ({{ ip }})
+Browser or app: {{ device }}
+Checks that fired: {{ reasons }}
+
+If it was not them, someone knows their password: reset it and end their sessions in the back office. If it was them (travelling, a new phone), they can sign in again from a usual place.
+
+{{ company_name }}
+'''
+
 [stock_alert]
 subject = "Back in stock: {{ product_name }}"
 heading = "Back in stock"

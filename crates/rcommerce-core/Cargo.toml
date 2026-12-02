@@ -51,6 +51,9 @@ http = { workspace = true }
 
 # HTTP client (for external services)
 reqwest = { workspace = true }
+# GeoIP database (DB-IP Lite / GeoLite2) for the suspicious sign-in checks
+maxminddb = "0.33"
+flate2 = "1"
 
 # Regex for validation
 regex = { workspace = true }

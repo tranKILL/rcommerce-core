@@ -344,6 +344,87 @@ Si vous ne pouvez plus vous connecter, écrivez à {{ support_email }}.
 {{ company_name }}
 '''
 
+[new_sign_in]
+subject = "Nouvelle connexion à votre compte"
+intro = "Bonjour {{ customer_name }}, quelqu'un vient de se connecter à votre compte chez {{ company_name }} depuis un appareil ou un lieu inhabituel."
+when = "Quand"
+where = "Où"
+device = "Navigateur ou application"
+if_you = "Si c'était vous, vous n'avez rien à faire."
+not_you_title = "Ce n'était pas vous ?"
+not_you = "Quelqu'un connaît peut-être votre mot de passe. Ce lien vous déconnecte partout et vous demande de choisir un nouveau mot de passe."
+not_you_button = "Ce n'était pas moi"
+review = "Vos connexions récentes :"
+button = "Ouvrir les paramètres de sécurité"
+unknown_place = "Lieu inconnu"
+unknown_device = "Navigateur inconnu"
+heading = "Nouvelle connexion à votre compte"
+text = '''
+Bonjour {{ customer_name }}, quelqu'un vient de se connecter à votre compte chez {{ company_name }} depuis un appareil ou un lieu inhabituel.
+
+Quand: {{ when }}
+Où: {{ place }} ({{ ip }})
+Navigateur ou application: {{ device }}
+
+Si c'était vous, vous n'avez rien à faire.
+
+Ce n'était pas vous ? Quelqu'un connaît peut-être votre mot de passe. Ce lien vous déconnecte partout et vous demande de choisir un nouveau mot de passe.
+{{ not_me_url }}
+
+Vos connexions récentes : {{ security_url }}
+
+{{ company_name }}
+'''
+
+[sign_in_code]
+subject = "Votre code de connexion"
+heading = "Confirmez que c'est bien vous"
+intro = "Bonjour {{ customer_name }}, quelqu'un se connecte à votre compte chez {{ company_name }} depuis un appareil ou un lieu inhabituel. Si c'est vous, saisissez ce code pour terminer."
+code_label = "Code de connexion"
+expires = "Le code est valable une fois, pendant 10 minutes."
+where = "Où"
+device = "Navigateur ou application"
+not_you_title = "Ce n'est pas vous ?"
+not_you = "Ne communiquez ce code à personne. Quelqu'un connaît peut-être votre mot de passe : changez-le dans votre compte."
+text = '''
+Bonjour {{ customer_name }}, quelqu'un se connecte à votre compte chez {{ company_name }} depuis un appareil ou un lieu inhabituel. Si c'est vous, saisissez ce code pour terminer.
+
+{{ code }}
+
+Le code est valable une fois, pendant 10 minutes.
+
+Où: {{ place }} ({{ ip }})
+Navigateur ou application: {{ device }}
+
+Ce n'est pas vous ? Ne communiquez ce code à personne. Quelqu'un connaît peut-être votre mot de passe : changez-le dans votre compte.
+
+{{ company_name }}
+'''
+
+[staff_sign_in_refused]
+subject = "Connexion d'un membre du personnel refusée : {{ staff_email }}"
+heading = "Une connexion du personnel a été refusée"
+intro = "Une connexion à un compte du personnel chez {{ company_name }} semblait trop risquée et a été refusée, bien que le mot de passe soit correct."
+staff = "Membre du personnel"
+when = "Quand"
+where = "Où"
+device = "Navigateur ou application"
+reasons = "Contrôles déclenchés"
+action = "Si ce n'était pas cette personne, quelqu'un connaît son mot de passe : réinitialisez-le et mettez fin à ses sessions dans le back-office. Si c'était bien elle (en voyage, nouveau téléphone), elle peut se reconnecter depuis un lieu habituel."
+text = '''
+Une connexion à un compte du personnel chez {{ company_name }} semblait trop risquée et a été refusée, bien que le mot de passe soit correct.
+
+Membre du personnel: {{ staff_name }} <{{ staff_email }}>
+Quand: {{ when }}
+Où: {{ place }} ({{ ip }})
+Navigateur ou application: {{ device }}
+Contrôles déclenchés: {{ reasons }}
+
+Si ce n'était pas cette personne, quelqu'un connaît son mot de passe : réinitialisez-le et mettez fin à ses sessions dans le back-office. Si c'était bien elle (en voyage, nouveau téléphone), elle peut se reconnecter depuis un lieu habituel.
+
+{{ company_name }}
+'''
+
 [stock_alert]
 subject = "De retour en stock : {{ product_name }}"
 heading = "De retour en stock"

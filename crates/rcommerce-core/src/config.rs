@@ -540,10 +540,16 @@ fn default_allowed_methods() -> Vec<String> {
 /// Default CORS request headers, also used when a `[server.cors]` section
 /// leaves them out (without `Authorization` no API call could carry a token)
 fn default_allowed_headers() -> Vec<String> {
-    ["Content-Type", "Authorization", "X-Requested-With"]
-        .into_iter()
-        .map(String::from)
-        .collect()
+    // X-Device-Token: the device of a sign-in (suspicious sign-in checks)
+    [
+        "Content-Type",
+        "Authorization",
+        "X-Requested-With",
+        "X-Device-Token",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -769,6 +775,10 @@ pub struct SecurityConfig {
     /// sent keep working when `jwt.secret` changes; unset, they are keyed with it.
     #[serde(default)]
     pub unsubscribe_key: Option<Secret>,
+
+    /// Suspicious sign-in checks: scores, thresholds, GeoIP database
+    #[serde(default)]
+    pub suspicious_login: SuspiciousLoginConfig,
 }
 
 impl Default for SecurityConfig {
@@ -780,6 +790,49 @@ impl Default for SecurityConfig {
             mfa: MfaConfig::default(),
             webauthn: WebauthnConfig::default(),
             unsubscribe_key: None,
+            suspicious_login: SuspiciousLoginConfig::default(),
+        }
+    }
+}
+
+/// What the suspicious sign-in checks do
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SuspiciousLoginMode {
+    /// Record and score attempts, e-mail at medium risk, step up or refuse at high
+    #[default]
+    Act,
+    /// Record and score attempts only (to tune the scores)
+    Monitor,
+    /// Record nothing
+    Off,
+}
+
+/// `[security.suspicious_login]`
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SuspiciousLoginConfig {
+    #[serde(default)]
+    pub mode: SuspiciousLoginMode,
+    /// The GeoIP database (MaxMind format: DB-IP Lite or GeoLite2 City); unset =
+    /// places unknown, so the place checks pass
+    #[serde(default)]
+    pub geoip_path: Option<std::path::PathBuf>,
+    /// Download DB-IP Lite City to `geoip_path` when the file is missing or a month
+    /// old (default on). Turn it off to manage the file yourself (GeoLite2).
+    #[serde(default = "default_true")]
+    pub geoip_auto_update: bool,
+    /// The scores of the checks and the thresholds
+    #[serde(flatten)]
+    pub rules: crate::services::sign_in_risk::Rules,
+}
+
+impl Default for SuspiciousLoginConfig {
+    fn default() -> Self {
+        Self {
+            mode: SuspiciousLoginMode::default(),
+            geoip_path: None,
+            geoip_auto_update: true,
+            rules: crate::services::sign_in_risk::Rules::default(),
         }
     }
 }
@@ -2303,6 +2356,53 @@ allowed_origins = ["https://shop.example.com"]
         assert_eq!(cors.allowed_methods, default_allowed_methods());
         assert_eq!(cors.allowed_headers, default_allowed_headers());
         assert!(cors.enabled);
+    }
+
+    #[test]
+    fn suspicious_login_section_changes_some_scores_and_keeps_the_rest() {
+        let toml_str = r#"
+[security.suspicious_login]
+mode = "monitor"
+geoip_path = "/var/lib/rcommerce/geo.mmdb"
+high = 80
+max_speed_kmh = 900
+allowed_countries = []
+"#;
+        let config: Config = toml::from_str(toml_str).expect("config parses");
+        let watch = &config.security.suspicious_login;
+        assert_eq!(watch.mode, SuspiciousLoginMode::Monitor);
+        let path = watch.geoip_path.as_deref().and_then(|p| p.to_str());
+        assert_eq!(path, Some("/var/lib/rcommerce/geo.mmdb"));
+        assert!(watch.geoip_auto_update);
+        assert_eq!(watch.rules.high, 80);
+        assert!((watch.rules.max_speed_kmh - 900.0).abs() < f64::EPSILON);
+        assert!(watch.rules.allowed_countries.is_empty());
+        assert_eq!(watch.rules.medium, 40);
+        assert_eq!(watch.rules.new_device, 25);
+    }
+
+    #[test]
+    fn browsers_may_send_the_device_token_by_default() {
+        let config: Config = toml::from_str("[server]\nport = 8080\n").unwrap();
+        let headers = &config.server.cors.allowed_headers;
+        assert!(
+            headers
+                .iter()
+                .any(|h| h.eq_ignore_ascii_case("x-device-token")),
+            "{headers:?}"
+        );
+    }
+
+    #[test]
+    fn suspicious_login_acts_by_default() {
+        let config: Config = toml::from_str("[server]\nport = 8080\n").unwrap();
+        let watch = &config.security.suspicious_login;
+        assert_eq!(watch.mode, SuspiciousLoginMode::Act);
+        assert!(watch.geoip_path.is_none());
+        assert!(
+            watch.rules.allowed_countries.is_empty(),
+            "any country unless the store lists some"
+        );
     }
 
     #[test]

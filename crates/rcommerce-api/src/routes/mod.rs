@@ -43,6 +43,7 @@ pub mod push;
 pub mod review;
 pub mod security_notice;
 pub mod shop_orders;
+pub mod sign_in_watch;
 pub mod staff_lists;
 pub mod statistics;
 pub mod stock_alerts;

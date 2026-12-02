@@ -344,6 +344,87 @@ Dacă nu vă mai puteți conecta, scrieți la {{ support_email }}.
 {{ company_name }}
 '''
 
+[new_sign_in]
+subject = "Conectare nouă la contul dumneavoastră"
+intro = "Bună ziua, {{ customer_name }}, cineva tocmai s-a conectat la contul de la {{ company_name }} de pe un dispozitiv sau dintr-un loc pe care nu îl folosiți de obicei."
+when = "Când"
+where = "Unde"
+device = "Browser sau aplicație"
+if_you = "Dacă ați fost dumneavoastră, nu trebuie să faceți nimic."
+not_you_title = "Nu ați fost dumneavoastră?"
+not_you = "Este posibil ca cineva să vă cunoască parola. Acest link vă deconectează peste tot și vă cere să alegeți o parolă nouă."
+not_you_button = "Nu am fost eu"
+review = "Conectările dumneavoastră recente:"
+button = "Deschideți setările de securitate"
+unknown_place = "Loc necunoscut"
+unknown_device = "Browser necunoscut"
+heading = "Conectare nouă la contul dumneavoastră"
+text = '''
+Bună ziua, {{ customer_name }}, cineva tocmai s-a conectat la contul de la {{ company_name }} de pe un dispozitiv sau dintr-un loc pe care nu îl folosiți de obicei.
+
+Când: {{ when }}
+Unde: {{ place }} ({{ ip }})
+Browser sau aplicație: {{ device }}
+
+Dacă ați fost dumneavoastră, nu trebuie să faceți nimic.
+
+Nu ați fost dumneavoastră? Este posibil ca cineva să vă cunoască parola. Acest link vă deconectează peste tot și vă cere să alegeți o parolă nouă.
+{{ not_me_url }}
+
+Conectările dumneavoastră recente: {{ security_url }}
+
+{{ company_name }}
+'''
+
+[sign_in_code]
+subject = "Codul dumneavoastră de conectare"
+heading = "Confirmați că sunteți dumneavoastră"
+intro = "Bună ziua, {{ customer_name }}, cineva se conectează la contul de la {{ company_name }} de pe un dispozitiv sau dintr-un loc pe care nu îl folosiți de obicei. Dacă sunteți dumneavoastră, introduceți acest cod."
+code_label = "Cod de conectare"
+expires = "Codul funcționează o singură dată, timp de 10 minute."
+where = "Unde"
+device = "Browser sau aplicație"
+not_you_title = "Nu sunteți dumneavoastră?"
+not_you = "Nu dați acest cod nimănui. Este posibil ca cineva să vă cunoască parola: schimbați-o în contul dumneavoastră."
+text = '''
+Bună ziua, {{ customer_name }}, cineva se conectează la contul de la {{ company_name }} de pe un dispozitiv sau dintr-un loc pe care nu îl folosiți de obicei. Dacă sunteți dumneavoastră, introduceți acest cod.
+
+{{ code }}
+
+Codul funcționează o singură dată, timp de 10 minute.
+
+Unde: {{ place }} ({{ ip }})
+Browser sau aplicație: {{ device }}
+
+Nu sunteți dumneavoastră? Nu dați acest cod nimănui. Este posibil ca cineva să vă cunoască parola: schimbați-o în contul dumneavoastră.
+
+{{ company_name }}
+'''
+
+[staff_sign_in_refused]
+subject = "Conectare a personalului refuzată: {{ staff_email }}"
+heading = "O conectare a personalului a fost refuzată"
+intro = "O conectare la un cont de personal de la {{ company_name }} a părut prea riscantă și a fost refuzată, deși parola era corectă."
+staff = "Membru al personalului"
+when = "Când"
+where = "Unde"
+device = "Browser sau aplicație"
+reasons = "Verificări declanșate"
+action = "Dacă nu a fost această persoană, cineva îi cunoaște parola: resetați-o și închideți-i sesiunile în back office. Dacă a fost ea (în călătorie, telefon nou), se poate conecta din nou dintr-un loc obișnuit."
+text = '''
+O conectare la un cont de personal de la {{ company_name }} a părut prea riscantă și a fost refuzată, deși parola era corectă.
+
+Membru al personalului: {{ staff_name }} <{{ staff_email }}>
+Când: {{ when }}
+Unde: {{ place }} ({{ ip }})
+Browser sau aplicație: {{ device }}
+Verificări declanșate: {{ reasons }}
+
+Dacă nu a fost această persoană, cineva îi cunoaște parola: resetați-o și închideți-i sesiunile în back office. Dacă a fost ea (în călătorie, telefon nou), se poate conecta din nou dintr-un loc obișnuit.
+
+{{ company_name }}
+'''
+
 [stock_alert]
 subject = "Din nou în stoc: {{ product_name }}"
 heading = "Din nou în stoc"

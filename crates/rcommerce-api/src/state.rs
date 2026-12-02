@@ -210,6 +210,9 @@ pub struct AppState {
     pub passkeys: Option<rcommerce_core::services::two_factor::passkeys::Passkeys>,
     /// Push notifications to the mobile apps (`[push]`); None = no push
     pub push: Option<Arc<rcommerce_core::push::PushSender>>,
+    /// Where addresses are, for the suspicious sign-in checks
+    /// (`[security.suspicious_login] geoip_path`); `Nowhere` without a database
+    pub places: Arc<dyn rcommerce_core::services::sign_in_risk::Locate>,
 }
 
 /// Authenticator-app key and passkey relying party from `[security]`; a bad setting
@@ -431,6 +434,7 @@ impl AppState {
             totp_key,
             passkeys,
             push: None,
+            places: Arc::new(rcommerce_core::services::sign_in_risk::Nowhere),
         }
     }
 }

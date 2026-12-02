@@ -344,6 +344,87 @@ Wenn Sie sich nicht mehr anmelden können, schreiben Sie an {{ support_email }}.
 {{ company_name }}
 '''
 
+[new_sign_in]
+subject = "Neue Anmeldung bei Ihrem Konto"
+intro = "Hallo {{ customer_name }}, soeben hat sich jemand bei Ihrem Konto bei {{ company_name }} von einem Gerät oder Ort angemeldet, den Sie sonst nicht nutzen."
+when = "Wann"
+where = "Wo"
+device = "Browser oder App"
+if_you = "Wenn Sie das waren, müssen Sie nichts tun."
+not_you_title = "Waren Sie das nicht?"
+not_you = "Möglicherweise kennt jemand Ihr Passwort. Dieser Link meldet Sie überall ab und bittet Sie, ein neues Passwort zu wählen."
+not_you_button = "Das war ich nicht"
+review = "Ihre letzten Anmeldungen:"
+button = "Sicherheitseinstellungen öffnen"
+unknown_place = "Unbekannter Ort"
+unknown_device = "Unbekannter Browser"
+heading = "Neue Anmeldung bei Ihrem Konto"
+text = '''
+Hallo {{ customer_name }}, soeben hat sich jemand bei Ihrem Konto bei {{ company_name }} von einem Gerät oder Ort angemeldet, den Sie sonst nicht nutzen.
+
+Wann: {{ when }}
+Wo: {{ place }} ({{ ip }})
+Browser oder App: {{ device }}
+
+Wenn Sie das waren, müssen Sie nichts tun.
+
+Waren Sie das nicht? Möglicherweise kennt jemand Ihr Passwort. Dieser Link meldet Sie überall ab und bittet Sie, ein neues Passwort zu wählen.
+{{ not_me_url }}
+
+Ihre letzten Anmeldungen: {{ security_url }}
+
+{{ company_name }}
+'''
+
+[sign_in_code]
+subject = "Ihr Anmeldecode"
+heading = "Bestätigen Sie, dass Sie es sind"
+intro = "Hallo {{ customer_name }}, jemand meldet sich bei Ihrem Konto bei {{ company_name }} von einem Gerät oder Ort an, den Sie sonst nicht nutzen. Wenn Sie das sind, geben Sie diesen Code ein."
+code_label = "Anmeldecode"
+expires = "Der Code gilt einmal, 10 Minuten lang."
+where = "Wo"
+device = "Browser oder App"
+not_you_title = "Sind Sie das nicht?"
+not_you = "Geben Sie diesen Code niemandem weiter. Möglicherweise kennt jemand Ihr Passwort: Ändern Sie es in Ihrem Konto."
+text = '''
+Hallo {{ customer_name }}, jemand meldet sich bei Ihrem Konto bei {{ company_name }} von einem Gerät oder Ort an, den Sie sonst nicht nutzen. Wenn Sie das sind, geben Sie diesen Code ein.
+
+{{ code }}
+
+Der Code gilt einmal, 10 Minuten lang.
+
+Wo: {{ place }} ({{ ip }})
+Browser oder App: {{ device }}
+
+Sind Sie das nicht? Geben Sie diesen Code niemandem weiter. Möglicherweise kennt jemand Ihr Passwort: Ändern Sie es in Ihrem Konto.
+
+{{ company_name }}
+'''
+
+[staff_sign_in_refused]
+subject = "Anmeldung eines Mitarbeiters abgelehnt: {{ staff_email }}"
+heading = "Eine Mitarbeiter-Anmeldung wurde abgelehnt"
+intro = "Eine Anmeldung bei einem Mitarbeiterkonto bei {{ company_name }} wirkte zu riskant und wurde abgelehnt, obwohl das Passwort stimmte."
+staff = "Mitarbeiter"
+when = "Wann"
+where = "Wo"
+device = "Browser oder App"
+reasons = "Ausgelöste Prüfungen"
+action = "War es nicht diese Person, kennt jemand ihr Passwort: Setzen Sie es zurück und beenden Sie ihre Sitzungen im Backoffice. War sie es (auf Reisen, neues Telefon), kann sie sich von einem gewohnten Ort aus erneut anmelden."
+text = '''
+Eine Anmeldung bei einem Mitarbeiterkonto bei {{ company_name }} wirkte zu riskant und wurde abgelehnt, obwohl das Passwort stimmte.
+
+Mitarbeiter: {{ staff_name }} <{{ staff_email }}>
+Wann: {{ when }}
+Wo: {{ place }} ({{ ip }})
+Browser oder App: {{ device }}
+Ausgelöste Prüfungen: {{ reasons }}
+
+War es nicht diese Person, kennt jemand ihr Passwort: Setzen Sie es zurück und beenden Sie ihre Sitzungen im Backoffice. War sie es (auf Reisen, neues Telefon), kann sie sich von einem gewohnten Ort aus erneut anmelden.
+
+{{ company_name }}
+'''
+
 [stock_alert]
 subject = "Wieder vorrätig: {{ product_name }}"
 heading = "Wieder vorrätig"

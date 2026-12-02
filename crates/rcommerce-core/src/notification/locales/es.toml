@@ -344,6 +344,87 @@ Si ya no puede iniciar sesión, escriba a {{ support_email }}.
 {{ company_name }}
 '''
 
+[new_sign_in]
+subject = "Nuevo inicio de sesión en su cuenta"
+intro = "Hola, {{ customer_name }}: alguien acaba de iniciar sesión en su cuenta de {{ company_name }} desde un dispositivo o lugar que no suele usar."
+when = "Cuándo"
+where = "Dónde"
+device = "Navegador o aplicación"
+if_you = "Si ha sido usted, no tiene que hacer nada."
+not_you_title = "¿No ha sido usted?"
+not_you = "Puede que alguien conozca su contraseña. Este enlace cierra todas sus sesiones y le pide que elija una contraseña nueva."
+not_you_button = "No he sido yo"
+review = "Sus inicios de sesión recientes:"
+button = "Abrir la configuración de seguridad"
+unknown_place = "Lugar desconocido"
+unknown_device = "Navegador desconocido"
+heading = "Nuevo inicio de sesión en su cuenta"
+text = '''
+Hola, {{ customer_name }}: alguien acaba de iniciar sesión en su cuenta de {{ company_name }} desde un dispositivo o lugar que no suele usar.
+
+Cuándo: {{ when }}
+Dónde: {{ place }} ({{ ip }})
+Navegador o aplicación: {{ device }}
+
+Si ha sido usted, no tiene que hacer nada.
+
+¿No ha sido usted? Puede que alguien conozca su contraseña. Este enlace cierra todas sus sesiones y le pide que elija una contraseña nueva.
+{{ not_me_url }}
+
+Sus inicios de sesión recientes: {{ security_url }}
+
+{{ company_name }}
+'''
+
+[sign_in_code]
+subject = "Su código de inicio de sesión"
+heading = "Confirme que es usted"
+intro = "Hola, {{ customer_name }}: alguien está iniciando sesión en su cuenta de {{ company_name }} desde un dispositivo o lugar que no suele usar. Si es usted, introduzca este código para terminar."
+code_label = "Código de inicio de sesión"
+expires = "El código sirve una vez, durante 10 minutos."
+where = "Dónde"
+device = "Navegador o aplicación"
+not_you_title = "¿No es usted?"
+not_you = "No comparta este código con nadie. Puede que alguien conozca su contraseña: cámbiela en su cuenta."
+text = '''
+Hola, {{ customer_name }}: alguien está iniciando sesión en su cuenta de {{ company_name }} desde un dispositivo o lugar que no suele usar. Si es usted, introduzca este código para terminar.
+
+{{ code }}
+
+El código sirve una vez, durante 10 minutos.
+
+Dónde: {{ place }} ({{ ip }})
+Navegador o aplicación: {{ device }}
+
+¿No es usted? No comparta este código con nadie. Puede que alguien conozca su contraseña: cámbiela en su cuenta.
+
+{{ company_name }}
+'''
+
+[staff_sign_in_refused]
+subject = "Inicio de sesión de personal rechazado: {{ staff_email }}"
+heading = "Se ha rechazado un inicio de sesión del personal"
+intro = "Un inicio de sesión en una cuenta del personal de {{ company_name }} parecía demasiado arriesgado y se ha rechazado, aunque la contraseña era correcta."
+staff = "Miembro del personal"
+when = "Cuándo"
+where = "Dónde"
+device = "Navegador o aplicación"
+reasons = "Comprobaciones activadas"
+action = "Si no fue esa persona, alguien conoce su contraseña: restablézcala y cierre sus sesiones en el back office. Si fue ella (de viaje, teléfono nuevo), puede volver a iniciar sesión desde un lugar habitual."
+text = '''
+Un inicio de sesión en una cuenta del personal de {{ company_name }} parecía demasiado arriesgado y se ha rechazado, aunque la contraseña era correcta.
+
+Miembro del personal: {{ staff_name }} <{{ staff_email }}>
+Cuándo: {{ when }}
+Dónde: {{ place }} ({{ ip }})
+Navegador o aplicación: {{ device }}
+Comprobaciones activadas: {{ reasons }}
+
+Si no fue esa persona, alguien conoce su contraseña: restablézcala y cierre sus sesiones en el back office. Si fue ella (de viaje, teléfono nuevo), puede volver a iniciar sesión desde un lugar habitual.
+
+{{ company_name }}
+'''
+
 [stock_alert]
 subject = "De nuevo en stock: {{ product_name }}"
 heading = "De nuevo en stock"

@@ -56,7 +56,7 @@ allowed_methods = ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
 # - Content-Type: Required for JSON request bodies
 # - Authorization: Required for JWT/API key authentication
 # - X-Requested-With: Common header used by frontend frameworks
-allowed_headers = ["Content-Type", "Authorization", "X-Requested-With"]
+allowed_headers = ["Content-Type", "Authorization", "X-Requested-With", "X-Device-Token"]
 
 # Allow credentials (cookies, authorization headers) (default: true)
 # Set to false if your API is completely public and doesn't use cookies/auth
@@ -135,6 +135,11 @@ expiry_hours = 24
 # rp_id = "example.com"
 # rp_name = "My Store"
 # origins = ["https://www.example.com", "https://admin.example.com"]
+
+# Suspicious sign-ins (docs/api/25-suspicious-sign-ins.md): on by default ("act")
+# [security.suspicious_login]
+# geoip_path = "/var/lib/rcommerce/dbip-city-lite.mmdb"   # places; downloaded monthly
+# allowed_countries = []   # e.g. ["BE", "NL", "FR"]; empty = any country
 
 # =============================================================================
 # CACHE & PERFORMANCE
