@@ -10793,6 +10793,52 @@ async fn test_wrong_passwords_from_many_networks_count_against_an_unfamiliar_sig
     app.cleanup().await.ok();
 }
 
+/// Wrong passwords from the sign-in's own network still count when many more,
+/// newer ones come from elsewhere: those can't push them out of what is read
+#[tokio::test]
+#[ignore = "Requires PostgreSQL database with proper permissions"]
+async fn test_wrong_passwords_nearby_count_however_many_come_from_elsewhere() {
+    let app = risk_app().await;
+    let (customer, password) = app.create_test_customer().await.unwrap();
+    let email = customer.email.as_str();
+    let (status, _) = login_from(&app, email, &password, "203.0.113.7", None).await;
+    assert_eq!(status, 200);
+    for _ in 0..3 {
+        let (status, _) = login_from(&app, email, "wrong-password", "10.20.30.40", None).await;
+        assert_eq!(status, 401);
+    }
+    // they are recorded in the background
+    sleep(Duration::from_millis(300)).await;
+    // then 120 newer ones, each from its own network
+    sqlx::query(
+        "INSERT INTO sign_in_attempts (customer_id, at, ip, result) \
+         SELECT $1, NOW(), '100.64.' || g || '.1', 'wrong_password' \
+         FROM generate_series(1, 120) g",
+    )
+    .bind(customer.id)
+    .execute(&app.db_pool)
+    .await
+    .unwrap();
+
+    // a device and a network the account never used: every failure is read
+    let (status, body) = login_from(&app, email, &password, "10.20.30.40", None).await;
+    assert_eq!(status, 200, "{body}");
+    let access = body["access_token"].as_str().unwrap();
+    let (_, list) = get_authed(&app, "/customers/me/security/sign-ins", access).await;
+    let checks: Vec<&str> = list["sign_ins"][0]["flags"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["check"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        checks,
+        ["new_device", "new_ip", "failures_before"],
+        "{list}"
+    );
+    app.cleanup().await.ok();
+}
+
 /// A risky sign-in is e-mailed to the owner with a "This wasn't me" link: it ends
 /// every session, the password must be reset, and it works once
 #[tokio::test]

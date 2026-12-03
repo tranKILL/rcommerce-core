@@ -27,7 +27,8 @@ before the log) is not on its first sign-in: its device and address count as new
 
 The checks compare with the account's successful sign-ins of the last 90 days and
 its failed attempts of the last 15 minutes, read apart: many failed attempts never
-hide the sign-ins.
+hide the sign-ins, and many from elsewhere never hide those from the sign-in's own
+network or device.
 
 | Check | Score | Fires when |
 |---|---:|---|
@@ -229,10 +230,12 @@ Places come from a local database file in the MaxMind format: DB-IP Lite City
   can reach `high` (the API warns at start in `act` mode).
 - `geoip_auto_update = true` (default): once a day the API checks the file, and
   downloads this month's DB-IP Lite City to `geoip_path` when the file is missing or
-  older than 32 days. One process at a time downloads a file (a `<file name>.lock`
-  file beside it, taken over after an hour from a process that stopped); while
-  another process downloads it the check comes back after 15 minutes, after a failed
-  download after an hour. Servers with a copy of their own each keep theirs current. The download is over HTTPS only
+  older than 32 days (a file dated in the future, by a clock set differently, counts
+  as recent). One process at a time downloads a file: it holds a system lock on a
+  `<file name>.lock` file beside it, which ends with the process however it stops,
+  so no file date is trusted. While another process downloads it the check comes
+  back after 15 minutes, after a failed download after an hour. Servers with a copy
+  of their own each keep theirs current. The download is over HTTPS only
   and goes to disk as it comes (at most 256 MB), is unpacked from disk beside the
   file (at most 512 MB), checked, and renamed over it; the files left on the way are
   removed whatever happens. Stores of one process naming the same file share one copy

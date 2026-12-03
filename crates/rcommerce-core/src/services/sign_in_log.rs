@@ -26,8 +26,13 @@ pub const SHORTEN_AFTER_DAYS: i32 = 30;
 /// At most this many successful sign-ins are read for the checks
 const HISTORY_ROWS: i64 = 500;
 
-/// At most this many recent failed attempts are read for the checks
+/// At most this many recent failed attempts are read for the checks, from the
+/// sign-in's network or device, and as many again from elsewhere
 const RECENT_FAILURES: i64 = 100;
+
+/// An attempt from the network (`$5`) or the device (`$4`) of the one assessed;
+/// never NULL, so that `NOT` picks every other attempt
+const NEARBY: &str = "(COALESCE(device_id = $4, false) OR COALESCE(ip::inet <<= $5::cidr, false))";
 
 /// The columns of an [`Attempt`]
 const ATTEMPT_COLUMNS: &str =
@@ -95,15 +100,19 @@ pub async fn history(pool: &PgPool, customer_id: Uuid, near: &Attempt) -> Result
     if history.is_empty() {
         history.extend(forgotten_sign_in(pool, customer_id).await?);
     }
-    // the failures of `near`'s network or device count, or all of them when it is
-    // unfamiliar: read just those, so many failures from elsewhere can't push them
-    // out of the rows read
+    // the failures of `near`'s network or device count, and those from anywhere
+    // else when it is unfamiliar ($6): each read with its own limit, so many
+    // failures from elsewhere can't push the nearby ones out of the rows read
     let sql = format!(
-        "SELECT {ATTEMPT_COLUMNS} FROM sign_in_attempts \
-         WHERE customer_id = $1 AND result <> 'succeeded' \
-           AND at > NOW() - make_interval(mins => $2) \
-           AND ($6 OR device_id = $4 OR ip::inet <<= $5::cidr) \
-         ORDER BY at DESC LIMIT $3"
+        "(SELECT {ATTEMPT_COLUMNS} FROM sign_in_attempts \
+           WHERE customer_id = $1 AND result <> 'succeeded' \
+             AND at > NOW() - make_interval(mins => $2) AND {NEARBY} \
+           ORDER BY at DESC LIMIT $3) \
+         UNION ALL \
+         (SELECT {ATTEMPT_COLUMNS} FROM sign_in_attempts \
+           WHERE $6 AND customer_id = $1 AND result <> 'succeeded' \
+             AND at > NOW() - make_interval(mins => $2) AND NOT {NEARBY} \
+           ORDER BY at DESC LIMIT $3)"
     );
     let failures = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(customer_id)

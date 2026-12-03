@@ -299,7 +299,8 @@ pub(crate) async fn refresh_refused(
 
 /// End session `session` for its high-risk refresh `attempt`: recorded as refused
 /// (method `refresh`), the owner e-mailed and, for a staff member, the store's
-/// admins alerted (once in a while each)
+/// admins alerted (once in a while each). A session that could not be ended is
+/// still recorded as refused, but nobody is told it ended.
 async fn end_risky_session(
     state: &AppState,
     customer: &Customer,
@@ -310,23 +311,26 @@ async fn end_risky_session(
 ) {
     let pool = state.db.pool();
     let reason = RevokeReason::RiskyRefresh;
-    if let Err(e) = auth_session::revoke(pool, customer.id, session, reason).await {
-        tracing::error!("Risky refresh of {}: session not ended: {}", customer.id, e);
-    }
+    let revoked = auth_session::revoke(pool, customer.id, session, reason).await;
     let (method, outcome) = (Some("refresh"), Outcome::Refused);
     record(
         state, customer, client, attempt, assessment, method, outcome,
     )
     .await;
+    if let Err(e) = revoked {
+        tracing::error!("Risky refresh of {}: session not ended: {}", customer.id, e);
+        return;
+    }
     tracing::warn!(
         "Session of {} ended: high-risk refresh (risk {})",
         customer.id,
         assessment.score
     );
-    // unknown (database error): alerted, at worst one e-mail too many
+    // assignments unreadable (database error): the role alone decided, so no
+    // customer's details reach the admins by mistake
     let staff = two_factor::is_staff(pool, customer.id, &customer.role)
         .await
-        .unwrap_or(true);
+        .unwrap_or(false);
     if staff && security_notice::first_in_a_while(customer.id, "staff_session_ended") {
         alert_admins(
             state,
