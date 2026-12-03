@@ -425,6 +425,30 @@ Si ce n'était pas cette personne, quelqu'un connaît son mot de passe : réinit
 {{ company_name }}
 '''
 
+[sign_in_blocked]
+subject = "Une connexion à votre compte a été bloquée"
+heading = "Une connexion à votre compte a été bloquée"
+intro = "Bonjour {{ customer_name }}, quelqu'un s'est connecté à votre compte employé chez {{ company_name }} avec votre mot de passe, depuis un lieu ou un appareil jugé trop risqué. La connexion a été bloquée."
+when = "Quand"
+where = "Où"
+device = "Navigateur ou application"
+if_you = "Si c'était vous (en voyage, un nouveau téléphone), reconnectez-vous depuis un endroit habituel ou demandez à un administrateur."
+not_you = "Si ce n'était pas vous, quelqu'un connaît votre mot de passe : changez-le dès maintenant."
+button = "Changer mon mot de passe"
+text = '''
+Bonjour {{ customer_name }}, quelqu'un s'est connecté à votre compte employé chez {{ company_name }} avec votre mot de passe, depuis un lieu ou un appareil jugé trop risqué. La connexion a été bloquée.
+
+Quand: {{ when }}
+Où: {{ place }} ({{ ip }})
+Navigateur ou application: {{ device }}
+
+Si c'était vous (en voyage, un nouveau téléphone), reconnectez-vous depuis un endroit habituel ou demandez à un administrateur.
+
+Si ce n'était pas vous, quelqu'un connaît votre mot de passe : changez-le dès maintenant. {{ security_url }}
+
+{{ company_name }}
+'''
+
 [stock_alert]
 subject = "De retour en stock : {{ product_name }}"
 heading = "De retour en stock"

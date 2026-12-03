@@ -425,6 +425,30 @@ Was het deze persoon niet? Dan kent iemand het wachtwoord: stel het opnieuw in e
 {{ company_name }}
 '''
 
+[sign_in_blocked]
+subject = "Een aanmelding op uw account is geblokkeerd"
+heading = "Een aanmelding op uw account is geblokkeerd"
+intro = "Beste {{ customer_name }}, iemand heeft met uw wachtwoord aangemeld op uw personeelsaccount bij {{ company_name }}, vanaf een plaats of toestel dat te riskant leek. De aanmelding is geblokkeerd."
+when = "Wanneer"
+where = "Waar"
+device = "Browser of app"
+if_you = "Was u dit zelf (op reis, een nieuwe telefoon)? Meld u dan opnieuw aan vanaf een gewone plaats, of vraag het aan een beheerder."
+not_you = "Was u dit niet? Dan kent iemand uw wachtwoord: wijzig het nu."
+button = "Mijn wachtwoord wijzigen"
+text = '''
+Beste {{ customer_name }}, iemand heeft met uw wachtwoord aangemeld op uw personeelsaccount bij {{ company_name }}, vanaf een plaats of toestel dat te riskant leek. De aanmelding is geblokkeerd.
+
+Wanneer: {{ when }}
+Waar: {{ place }} ({{ ip }})
+Browser of app: {{ device }}
+
+Was u dit zelf (op reis, een nieuwe telefoon)? Meld u dan opnieuw aan vanaf een gewone plaats, of vraag het aan een beheerder.
+
+Was u dit niet? Dan kent iemand uw wachtwoord: wijzig het nu. {{ security_url }}
+
+{{ company_name }}
+'''
+
 [stock_alert]
 subject = "Weer op voorraad: {{ product_name }}"
 heading = "Weer op voorraad"

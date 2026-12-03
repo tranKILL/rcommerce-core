@@ -87,6 +87,7 @@ impl NotificationTemplate {
             "new_sign_in_html" => Ok(Self::new_sign_in_html()),
             "sign_in_code_html" => Ok(Self::sign_in_code_html()),
             "staff_sign_in_refused_html" => Ok(Self::staff_sign_in_refused_html()),
+            "sign_in_blocked_html" => Ok(Self::sign_in_blocked_html()),
             "stock_alert_html" => Ok(Self::stock_alert_html()),
             "cart_reminder_html" => Ok(Self::cart_reminder_html()),
             "verify_email_html" => Ok(Self::verify_email_html()),
@@ -185,6 +186,9 @@ impl NotificationTemplate {
             "sign_in_code.html" => Ok(include_str!("templates/sign_in_code.html").to_string()),
             "staff_sign_in_refused.html" => {
                 Ok(include_str!("templates/staff_sign_in_refused.html").to_string())
+            }
+            "sign_in_blocked.html" => {
+                Ok(include_str!("templates/sign_in_blocked.html").to_string())
             }
             "stock_alert.html" => Ok(include_str!("templates/stock_alert.html").to_string()),
             "cart_reminder.html" => Ok(include_str!("templates/cart_reminder.html").to_string()),
@@ -906,6 +910,32 @@ Questions? {{ contact_support_url }}
                 "ip".to_string(),
                 "device".to_string(),
                 "reasons".to_string(),
+                "company_name".to_string(),
+            ],
+        }
+    }
+
+    /// Tell staff members that a sign-in with their password was refused for its
+    /// risk, so they change it if it wasn't them
+    fn sign_in_blocked_html() -> Self {
+        Self {
+            id: "sign_in_blocked_html".to_string(),
+            name: "Sign-in Blocked HTML".to_string(),
+            subject: "{{ t.subject }}".to_string(),
+            body: "{{ t.text }}".to_string(),
+            html_body: Some(
+                Self::load_html_template("sign_in_blocked.html")
+                    .unwrap_or_else(|_| Self::get_default_html_template()),
+            ),
+            locale: i18n::BASE_LOCALE.to_string(),
+            channel: crate::notification::NotificationChannel::Email,
+            variables: vec![
+                "customer_name".to_string(),
+                "when".to_string(),
+                "place".to_string(),
+                "ip".to_string(),
+                "device".to_string(),
+                "security_url".to_string(),
                 "company_name".to_string(),
             ],
         }

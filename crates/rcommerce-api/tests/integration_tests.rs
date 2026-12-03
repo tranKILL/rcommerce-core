@@ -10646,10 +10646,10 @@ async fn test_sign_ins_are_scored_against_the_accounts_history() {
     let token = first["device_token"].as_str().unwrap().to_string();
     let (status, again) = login_from(&app, email, &password, "203.0.113.7", Some(&token)).await;
     assert_eq!(status, 200, "{again}");
-    assert_eq!(again["device_token"].as_str(), Some(token.as_str()));
+    // each sign-in gives the token again, good for another 180 days
+    let token = again["device_token"].as_str().unwrap().to_string();
 
-    // a forged token is a new device (the last character changed: A and E both
-    // end a 32-byte token)
+    // a forged token is a new device (its last character changed)
     let swap = if token.ends_with('A') { 'E' } else { 'A' };
     let forged = format!("{}{swap}", &token[..token.len() - 1]);
     let (status, _) = login_from(&app, email, &password, "203.0.113.7", Some(&forged)).await;
@@ -10682,7 +10682,8 @@ async fn test_sign_ins_are_scored_against_the_accounts_history() {
 }
 
 /// Wrong passwords on a known account are recorded and scored too, and three of them
-/// just before make the right one suspicious
+/// just before from the same network make the right one suspicious; those typed
+/// elsewhere (someone else's) don't count against the owner
 #[tokio::test]
 #[ignore = "Requires PostgreSQL database with proper permissions"]
 async fn test_wrong_passwords_are_recorded_and_count_against_the_next_sign_in() {
@@ -10692,10 +10693,23 @@ async fn test_wrong_passwords_are_recorded_and_count_against_the_next_sign_in() 
     let (_, first) = login_from(&app, email, &password, "203.0.113.7", None).await;
     let token = first["device_token"].as_str().unwrap().to_string();
 
-    for _ in 0..3 {
-        let (status, _) = login_from(&app, email, "wrong-password", "192.0.2.50", None).await;
-        assert_eq!(status, 401);
-    }
+    let wrong_from = |ip: &'static str| {
+        let app = &app;
+        async move {
+            for _ in 0..3 {
+                let (status, _) = login_from(app, email, "wrong-password", ip, None).await;
+                assert_eq!(status, 401);
+            }
+            // they are recorded in the background
+            sleep(Duration::from_millis(300)).await;
+        }
+    };
+    wrong_from("192.0.2.50").await;
+    let (status, body) = login_from(&app, email, &password, "203.0.113.7", Some(&token)).await;
+    assert_eq!(status, 200, "{body}");
+    let token = body["device_token"].as_str().unwrap().to_string();
+    // the next door address: the same /24
+    wrong_from("203.0.113.8").await;
     let (status, body) = login_from(&app, email, &password, "203.0.113.7", Some(&token)).await;
     assert_eq!(status, 200, "{body}");
     let access = body["access_token"].as_str().unwrap();
@@ -10706,13 +10720,18 @@ async fn test_wrong_passwords_are_recorded_and_count_against_the_next_sign_in() 
         .iter()
         .map(|s| s["result"].as_str().unwrap())
         .collect();
+    let wrong = "wrong_password";
     assert_eq!(
         results,
         [
             "succeeded",
-            "wrong_password",
-            "wrong_password",
-            "wrong_password",
+            wrong,
+            wrong,
+            wrong,
+            "succeeded",
+            wrong,
+            wrong,
+            wrong,
             "succeeded"
         ]
     );
@@ -10720,8 +10739,9 @@ async fn test_wrong_passwords_are_recorded_and_count_against_the_next_sign_in() 
         sign_ins[0]["flags"],
         serde_json::json!([{ "check": "failures_before", "score": 20 }])
     );
-    assert_eq!(sign_ins[1]["country"], "US");
-    assert!(sign_ins[1]["flags"]
+    assert_eq!(sign_ins[4]["flags"], serde_json::json!([]), "{list}");
+    assert_eq!(sign_ins[5]["country"], "US");
+    assert!(sign_ins[5]["flags"]
         .as_array()
         .unwrap()
         .iter()
@@ -10756,7 +10776,7 @@ async fn test_a_medium_risk_sign_in_is_emailed_with_a_single_use_this_wasnt_me_l
         !mail.contains("(test)"),
         "the raw browser header stays out: {mail}"
     );
-    let token = after(&mail, "/account/not-me?token=").to_string();
+    let token = after(&mail, "/account/not-me#token=").to_string();
 
     let disown = serde_json::json!({ "token": token });
     let (status, body) = post_from(
@@ -10780,6 +10800,36 @@ async fn test_a_medium_risk_sign_in_is_emailed_with_a_single_use_this_wasnt_me_l
     assert_eq!(status, 404, "the link works once");
     let _ = std::fs::remove_dir_all(&outbox);
     app.cleanup().await.ok();
+}
+
+/// The checks that fired on the newest of a sign-in list
+fn newest_checks(list: &serde_json::Value) -> Vec<String> {
+    list["sign_ins"][0]["flags"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["check"].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// Wait (up to 10 s) until an attempt of `customer` with `result` is recorded:
+/// refusals and failures are written in the background
+async fn wait_for_attempt(pool: &sqlx::PgPool, customer: uuid::Uuid, result: &str) {
+    for _ in 0..100 {
+        let found: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM sign_in_attempts WHERE customer_id = $1 AND result = $2)",
+        )
+        .bind(customer)
+        .bind(result)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        if found {
+            return;
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    panic!("no {result} attempt was recorded");
 }
 
 /// The first e-mail to `recipient` whose subject is `subject`, waiting up to 5 s
@@ -10866,7 +10916,9 @@ async fn test_a_high_risk_sign_in_without_a_second_factor_needs_an_emailed_code(
 }
 
 /// A high-risk sign-in of a staff member is refused even with the right password,
-/// recorded, and the store's admin address is alerted
+/// with the answer of a wrong one (nothing tells whoever tried that the password
+/// was right); it is recorded, the store's admin address is alerted and the owner
+/// is told to change the password
 #[tokio::test]
 #[ignore = "Requires PostgreSQL database with proper permissions"]
 async fn test_a_high_risk_staff_sign_in_is_refused_and_admins_are_alerted() {
@@ -10884,19 +10936,23 @@ async fn test_a_high_risk_staff_sign_in_is_refused_and_admins_are_alerted() {
     let access = home["access_token"].as_str().unwrap();
 
     let (status, body) = login_from(&app, email, &password, "192.0.2.50", None).await;
-    assert_eq!(status, 403, "{body}");
-    assert_eq!(body["error"]["code"], "sign_in_refused", "{body}");
-    assert!(body.get("access_token").is_none());
+    let unknown = login_from(&app, "nobody@shop.test", "wrong", "192.0.2.50", None).await;
+    assert_eq!((status, &body), (unknown.0, &unknown.1), "{body}");
+    assert_eq!(status, 401);
 
     let alert = wait_for_mail(&outbox, TEST_ADMIN_EMAIL).await;
     assert!(alert.contains(email), "{alert}");
     assert!(alert.contains("New York"), "{alert}");
     assert!(alert.contains("impossible_travel"), "{alert}");
-    // a retry is refused and recorded, without another alert
+    let notice = wait_for_subject(&outbox, email, "A sign-in to your account was blocked").await;
+    assert!(notice.contains("New York"), "{notice}");
+    assert!(notice.contains("password"), "{notice}");
+    // a retry is refused and recorded, without another alert or notice
     let (status, _) = login_from(&app, email, &password, "192.0.2.50", None).await;
-    assert_eq!(status, 403);
+    assert_eq!(status, 401);
     sleep(Duration::from_millis(500)).await;
     assert_eq!(mails_to(&outbox, TEST_ADMIN_EMAIL).len(), 1, "one alert");
+    assert_eq!(mails_to(&outbox, email).len(), 1, "one notice");
 
     let (_, list) = get_authed(&app, "/customers/me/security/sign-ins", access).await;
     assert_eq!(list["sign_ins"][0]["result"], "refused");
@@ -11095,8 +11151,9 @@ async fn test_admins_see_staff_sign_ins_and_high_risk_attempts() {
         .unwrap();
     let (_, home) = login_from(&app, &staff.email, &password, "203.0.113.7", None).await;
     let manager = home["access_token"].as_str().unwrap().to_string();
-    // refused: New York a moment after Brussels
+    // refused: New York a moment after Brussels (recorded in the background)
     login_from(&app, &staff.email, &password, "192.0.2.50", None).await;
+    wait_for_attempt(&app.db_pool, staff.id, "refused").await;
 
     let path = format!("/admin/staff/{}/sign-ins", staff.id);
     let (status, list) = get_authed(&app, &path, &admin).await;
@@ -11130,6 +11187,36 @@ async fn test_admins_see_staff_sign_ins_and_high_risk_attempts() {
             .await
             .0,
         403
+    );
+
+    // each look at the lists is in the security log: who looked, at whose
+    let admin_id = app
+        .app_state
+        .auth_service
+        .verify_access_token(&admin)
+        .unwrap()
+        .sub;
+    let seen: Vec<(String, Uuid, Option<Uuid>)> = sqlx::query_as(
+        "SELECT kind, customer_id, actor_id FROM security_events \
+         WHERE kind IN ('sign_ins_viewed', 'risky_sign_ins_viewed') \
+           AND customer_id IN ($1, $2) ORDER BY created_at",
+    )
+    .bind(staff.id)
+    .bind(admin_id)
+    .fetch_all(&app.db_pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        seen,
+        [
+            ("sign_ins_viewed".to_string(), staff.id, Some(admin_id)),
+            (
+                "risky_sign_ins_viewed".to_string(),
+                admin_id,
+                Some(admin_id)
+            ),
+        ],
+        "refused looks are not logged"
     );
     app.cleanup().await.ok();
 }
@@ -11233,7 +11320,7 @@ async fn test_this_wasnt_me_also_removes_second_factors() {
         .any());
 
     let mail = wait_for_subject(&outbox, email, "New sign-in to your account").await;
-    let token = after(&mail, "/account/not-me?token=").to_string();
+    let token = after(&mail, "/account/not-me#token=").to_string();
     let disown = serde_json::json!({ "token": token });
     let (status, body) = post_from(&app, "/auth/sign-in/disown", "203.0.113.7", None, disown).await;
     assert_eq!(status, 200, "{body}");
@@ -11288,7 +11375,7 @@ async fn test_this_wasnt_me_keeps_the_owners_earlier_second_factors() {
 
     // someone else with the mailbox uses the e-mail's link
     let mail = wait_for_subject(&outbox, email, "New sign-in to your account").await;
-    let token = after(&mail, "/account/not-me?token=").to_string();
+    let token = after(&mail, "/account/not-me#token=").to_string();
     let disown = serde_json::json!({ "token": token });
     let (status, body) = post_from(&app, "/auth/sign-in/disown", "192.0.2.50", None, disown).await;
     assert_eq!(status, 200, "{body}");
@@ -11399,12 +11486,13 @@ async fn test_the_emailed_code_is_replaced_by_a_new_one_and_counted_for_the_acco
 }
 
 /// A recovery code that makes a staff sign-in high risk gets it refused at the second
-/// step
+/// step, and the owner is told
 #[tokio::test]
 #[ignore = "Requires PostgreSQL database with proper permissions"]
 async fn test_a_staff_recovery_code_that_makes_a_sign_in_high_risk_is_refused() {
     use rcommerce_core::config::{StaffMfaPolicy, SuspiciousLoginMode};
-    let app = risk_app_full(None, SuspiciousLoginMode::Act, |s| {
+    let outbox = std::env::temp_dir().join(format!("rc-mail-{}", Uuid::new_v4()));
+    let app = risk_app_full(Some(&outbox), SuspiciousLoginMode::Act, |s| {
         with_two_factor(s, StaffMfaPolicy::Optional)
     })
     .await;
@@ -11439,6 +11527,9 @@ async fn test_a_staff_recovery_code_that_makes_a_sign_in_high_risk_is_refused() 
     .await;
     assert_eq!(status, 403, "{body}");
     assert_eq!(body["error"]["code"], "sign_in_refused", "{body}");
+    let blocked = "A sign-in to your account was blocked";
+    let notice = wait_for_subject(&outbox, email, blocked).await;
+    assert!(notice.contains("Lille"), "{notice}");
 
     // the refused code was not used up: from home (a new device, 45) it still works
     let (status, step) = login_from(&app, email, &password, "203.0.113.7", None).await;
@@ -11450,6 +11541,7 @@ async fn test_a_staff_recovery_code_that_makes_a_sign_in_high_risk_is_refused() 
     let (status, body) =
         post_from(&app, "/auth/login/second-factor", "203.0.113.7", None, body).await;
     assert_eq!(status, 200, "{body}");
+    let _ = std::fs::remove_dir_all(&outbox);
     app.cleanup().await.ok();
 }
 
@@ -11568,6 +11660,323 @@ async fn test_old_sign_in_attempts_are_shortened_then_deleted() {
             ("203.0.113.7", false),
             ("198.51.100.0", true)
         ]
+    );
+    app.cleanup().await.ok();
+}
+
+/// At most 10 sign-in codes an hour are e-mailed to an account, whatever the
+/// addresses asking: the next sign-in needing one waits (429)
+#[tokio::test]
+#[ignore = "Requires PostgreSQL database with proper permissions"]
+async fn test_sign_in_codes_are_capped_at_10_an_hour_per_account() {
+    use rcommerce_core::config::SuspiciousLoginMode;
+    let outbox = std::env::temp_dir().join(format!("rc-mail-{}", Uuid::new_v4()));
+    // any new device is high risk
+    let app = risk_app_full(Some(&outbox), SuspiciousLoginMode::Act, |s| {
+        let mut config = s.auth_service.config().clone();
+        config.security.suspicious_login.rules.new_device = 70;
+        s.auth_service = AuthService::new(config);
+    })
+    .await;
+    let (customer, password) = app.create_test_customer().await.unwrap();
+    let email = customer.email.as_str();
+    login_from(&app, email, &password, "203.0.113.7", None).await;
+
+    // one address each, so no address runs out of attempts
+    for i in 0..10 {
+        let ip = format!("198.51.100.{}", 100 + i);
+        let (status, step) = login_from(&app, email, &password, &ip, None).await;
+        assert_eq!(status, 403, "{i}: {step}");
+        assert_eq!(step["error"]["code"], "email_code_required", "{i}: {step}");
+    }
+    let response = app
+        .http_client
+        .post(format!("{}/api/v1/auth/login", app.base_url()))
+        .header("x-forwarded-for", "198.51.100.120")
+        .json(&serde_json::json!({ "email": email, "password": password }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 429);
+    assert!(response.headers().contains_key("retry-after"));
+    let body: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(body["error"]["code"], "sign_in_code_limit", "{body}");
+
+    sleep(Duration::from_millis(500)).await;
+    let codes = mails_to(&outbox, email)
+        .iter()
+        .filter(|m| m.contains("Subject: Your sign-in code\n"))
+        .count();
+    assert_eq!(codes, 10);
+    let _ = std::fs::remove_dir_all(&outbox);
+    app.cleanup().await.ok();
+}
+
+/// "Sign out everywhere else" needs a recent proof: a refreshed access token is
+/// not one (whoever stole the session can't lock the owner's devices out with it)
+#[tokio::test]
+#[ignore = "Requires PostgreSQL database with proper permissions"]
+async fn test_signing_out_everywhere_else_needs_a_recent_proof() {
+    let app = risk_app().await;
+    let (customer, password) = app.create_test_customer().await.unwrap();
+    let email = customer.email.as_str();
+    let (_, other) = login_from(&app, email, &password, "203.0.113.7", None).await;
+    let (_, this) = login_from(&app, email, &password, "203.0.113.7", None).await;
+    let body = serde_json::json!({ "refresh_token": this["refresh_token"] });
+    let (status, refreshed) = post_from(&app, "/auth/refresh", "203.0.113.7", None, body).await;
+    assert_eq!(status, 200, "{refreshed}");
+    let stale = refreshed["access_token"].as_str().unwrap();
+
+    let path = "/customers/me/security/sign-out-others";
+    let (status, body) = post_json(&app, path, serde_json::json!({}), Some(stale)).await;
+    assert_eq!(
+        (status, body["error"]["code"].as_str()),
+        (403, Some("reauth_required")),
+        "{body}"
+    );
+    let proof = serde_json::json!({ "password": password });
+    let (status, again) = post_json(&app, "/auth/reauth", proof, Some(stale)).await;
+    assert_eq!(status, 200, "{again}");
+    let fresh = again["access_token"].as_str().unwrap();
+    let (status, body) = post_json(&app, path, serde_json::json!({}), Some(fresh)).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["ended"], 1);
+    let other_refresh = other["refresh_token"].as_str().unwrap();
+    assert_eq!(refresh(&app, other_refresh).await.0, 401);
+    app.cleanup().await.ok();
+}
+
+/// A device token names its device for the account it was given to, for 180
+/// days: another account on the same browser, or an old token, is a new device
+#[tokio::test]
+#[ignore = "Requires PostgreSQL database with proper permissions"]
+async fn test_a_device_token_names_its_device_for_its_own_account_only() {
+    use rcommerce_core::services::sign_in_log;
+    let app = risk_app().await;
+    let (ann, ann_password) = app.create_test_customer().await.unwrap();
+    let (bob, bob_password) = app.create_test_customer().await.unwrap();
+    let here = "203.0.113.7";
+    let (_, first) = login_from(&app, &ann.email, &ann_password, here, None).await;
+    let anns = first["device_token"].as_str().unwrap().to_string();
+    login_from(&app, &bob.email, &bob_password, here, None).await;
+
+    let newest_device = |customer: Uuid| {
+        sqlx::query_scalar::<_, Option<Uuid>>(
+            "SELECT device_id FROM sign_in_attempts WHERE customer_id = $1 \
+             ORDER BY at DESC LIMIT 1",
+        )
+        .bind(customer)
+        .fetch_one(&app.db_pool)
+    };
+    let anns_device = newest_device(ann.id).await.unwrap();
+    let (status, body) = login_from(&app, &bob.email, &bob_password, here, Some(&anns)).await;
+    assert_eq!(status, 200, "{body}");
+    let bob_access = body["access_token"].as_str().unwrap();
+    let (_, list) = get_authed(&app, "/customers/me/security/sign-ins", bob_access).await;
+    assert_eq!(newest_checks(&list), ["new_device"], "{list}");
+    // Bob's sign-ins on that browser get a device id of their own: nothing ties the
+    // two accounts together
+    assert_ne!(newest_device(bob.id).await.unwrap(), anns_device);
+
+    let (status, body) = login_from(&app, &ann.email, &ann_password, here, Some(&anns)).await;
+    assert_eq!(status, 200, "{body}");
+    let ann_access = body["access_token"].as_str().unwrap().to_string();
+    let (_, list) = get_authed(&app, "/customers/me/security/sign-ins", &ann_access).await;
+    assert_eq!(newest_checks(&list), Vec::<String>::new(), "{list}");
+
+    // Ann's device, in a token given 181 days ago
+    let device: Uuid =
+        sqlx::query_scalar("SELECT device_id FROM sign_in_attempts WHERE customer_id = $1 LIMIT 1")
+            .bind(ann.id)
+            .fetch_one(&app.db_pool)
+            .await
+            .unwrap();
+    let secret = &app.app_state.auth_service.config().security.jwt.secret;
+    let key = sign_in_log::device_key(secret.as_bytes());
+    let then = chrono::Utc::now() - chrono::Duration::days(181);
+    let old = sign_in_log::device_token(&key, device, ann.id, then);
+    let (status, body) = login_from(&app, &ann.email, &ann_password, here, Some(&old)).await;
+    assert_eq!(status, 200, "{body}");
+    let (_, list) = get_authed(&app, "/customers/me/security/sign-ins", &ann_access).await;
+    assert_eq!(newest_checks(&list), ["new_device"], "{list}");
+    app.cleanup().await.ok();
+}
+
+/// The "This wasn't me" link carries its token after `#` (browsers never send it to
+/// a server, nor in a Referer) and works 7 days
+#[tokio::test]
+#[ignore = "Requires PostgreSQL database with proper permissions"]
+async fn test_a_this_wasnt_me_link_works_7_days() {
+    let outbox = std::env::temp_dir().join(format!("rc-mail-{}", Uuid::new_v4()));
+    let app = risk_app_with(Some(&outbox)).await;
+    let (customer, password) = app.create_test_customer().await.unwrap();
+    let email = customer.email.as_str();
+    login_from(&app, email, &password, "203.0.113.7", None).await;
+    // Lille, a new device: medium
+    login_from(&app, email, &password, "198.51.100.30", None).await;
+    let mail = wait_for_mail(&outbox, email).await;
+    assert!(!mail.contains("not-me?"), "{mail}");
+    let token = after(&mail, "/account/not-me#token=").to_string();
+
+    let age = |days: i32| {
+        sqlx::query(
+            "UPDATE sign_in_attempts SET at = NOW() - make_interval(days => $2) \
+             WHERE customer_id = $1 AND disown_token_hash IS NOT NULL",
+        )
+        .bind(customer.id)
+        .bind(days)
+        .execute(&app.db_pool)
+    };
+    let disown = serde_json::json!({ "token": token });
+    age(8).await.unwrap();
+    let (status, _) = post_from(
+        &app,
+        "/auth/sign-in/disown",
+        "203.0.113.7",
+        None,
+        disown.clone(),
+    )
+    .await;
+    assert_eq!(status, 404, "8 days old");
+    age(6).await.unwrap();
+    let (status, body) = post_from(&app, "/auth/sign-in/disown", "203.0.113.7", None, disown).await;
+    assert_eq!(status, 200, "6 days old: {body}");
+    let _ = std::fs::remove_dir_all(&outbox);
+    app.cleanup().await.ok();
+}
+
+/// After "This wasn't me", the intruder's device and place are no longer the
+/// account's: their next sign-in, even with the password, is new again
+#[tokio::test]
+#[ignore = "Requires PostgreSQL database with proper permissions"]
+async fn test_after_this_wasnt_me_the_intruders_device_is_new_again() {
+    let outbox = std::env::temp_dir().join(format!("rc-mail-{}", Uuid::new_v4()));
+    let app = risk_app_with(Some(&outbox)).await;
+    let (customer, password) = app.create_test_customer().await.unwrap();
+    let email = customer.email.as_str();
+    login_from(&app, email, &password, "203.0.113.7", None).await;
+    let hash: String = sqlx::query_scalar("SELECT password_hash FROM customers WHERE id = $1")
+        .bind(customer.id)
+        .fetch_one(&app.db_pool)
+        .await
+        .unwrap();
+    // the intruder: Lille, a new device (medium)
+    let (status, body) = login_from(&app, email, &password, "198.51.100.30", None).await;
+    assert_eq!(status, 200, "{body}");
+    let intruder_device = body["device_token"].as_str().unwrap().to_string();
+    let mail = wait_for_mail(&outbox, email).await;
+    let token = after(&mail, "/account/not-me#token=").to_string();
+    let disown = serde_json::json!({ "token": token });
+    let (status, body) = post_from(&app, "/auth/sign-in/disown", "203.0.113.7", None, disown).await;
+    assert_eq!(status, 200, "{body}");
+
+    // the intruder gets hold of the password again
+    sqlx::query("UPDATE customers SET password_hash = $2 WHERE id = $1")
+        .bind(customer.id)
+        .bind(&hash)
+        .execute(&app.db_pool)
+        .await
+        .unwrap();
+    let device = Some(intruder_device.as_str());
+    let (status, body) = login_from(&app, email, &password, "198.51.100.30", device).await;
+    assert_eq!(status, 200, "{body}");
+    let access = body["access_token"].as_str().unwrap();
+    let (_, list) = get_authed(&app, "/customers/me/security/sign-ins", access).await;
+    let checks = newest_checks(&list);
+    for check in ["new_device", "new_ip", "new_country"] {
+        assert!(checks.iter().any(|c| c == check), "{check}: {list}");
+    }
+    let _ = std::fs::remove_dir_all(&outbox);
+    app.cleanup().await.ok();
+}
+
+/// A refresh renews the device token it was sent (for another 180 days), so a
+/// device stays known while its sessions go on; it gives none for a token that is
+/// not valid for the account
+#[tokio::test]
+#[ignore = "Requires PostgreSQL database with proper permissions"]
+async fn test_a_refresh_renews_a_valid_device_token() {
+    use rcommerce_core::services::sign_in_log;
+    let app = risk_app().await;
+    let (customer, password) = app.create_test_customer().await.unwrap();
+    let email = customer.email.as_str();
+    let (_, home) = login_from(&app, email, &password, "203.0.113.7", None).await;
+    let today = home["device_token"].as_str().unwrap().to_string();
+    let device: Uuid =
+        sqlx::query_scalar("SELECT device_id FROM sign_in_attempts WHERE customer_id = $1 LIMIT 1")
+            .bind(customer.id)
+            .fetch_one(&app.db_pool)
+            .await
+            .unwrap();
+    let secret = &app.app_state.auth_service.config().security.jwt.secret;
+    let key = sign_in_log::device_key(secret.as_bytes());
+    let then = chrono::Utc::now() - chrono::Duration::days(170);
+    let old = sign_in_log::device_token(&key, device, customer.id, then);
+
+    let body = serde_json::json!({ "refresh_token": home["refresh_token"] });
+    let (status, renewed) = post_from(&app, "/auth/refresh", "203.0.113.7", Some(&old), body).await;
+    assert_eq!(status, 200, "{renewed}");
+    assert_eq!(
+        renewed["device_token"],
+        today.as_str(),
+        "renewed from today"
+    );
+
+    let body = serde_json::json!({ "refresh_token": renewed["refresh_token"] });
+    let (status, none) =
+        post_from(&app, "/auth/refresh", "203.0.113.7", Some("forged"), body).await;
+    assert_eq!(status, 200, "{none}");
+    assert!(none.get("device_token").is_none(), "{none}");
+    app.cleanup().await.ok();
+}
+
+/// Refreshing a session is scored like a sign-in: a high-risk refresh ends the
+/// session and is recorded as refused; a medium one goes on
+#[tokio::test]
+#[ignore = "Requires PostgreSQL database with proper permissions"]
+async fn test_a_high_risk_refresh_ends_the_session() {
+    let app = risk_app().await;
+    let (customer, password) = app.create_test_customer().await.unwrap();
+    let email = customer.email.as_str();
+    let (_, home) = login_from(&app, email, &password, "203.0.113.7", None).await;
+    let device = home["device_token"].as_str().unwrap().to_string();
+
+    // Lille, the same device: a new address in a new country, medium
+    let body = serde_json::json!({ "refresh_token": home["refresh_token"] });
+    let (status, near) =
+        post_from(&app, "/auth/refresh", "198.51.100.30", Some(&device), body).await;
+    assert_eq!(status, 200, "{near}");
+    let access = near["access_token"].as_str().unwrap().to_string();
+
+    // New York a moment after Brussels: high
+    let body = serde_json::json!({ "refresh_token": near["refresh_token"] });
+    let (status, far) = post_from(&app, "/auth/refresh", "192.0.2.50", Some(&device), body).await;
+    assert_eq!(status, 401, "{far}");
+    assert!(far.get("access_token").is_none());
+    let (status, _) = get_authed(&app, "/customers/me/security/sign-ins", &access).await;
+    assert_eq!(status, 401, "the session ended with its access tokens");
+    let reason: Option<String> =
+        sqlx::query_scalar("SELECT revoked_reason FROM auth_sessions WHERE customer_id = $1")
+            .bind(customer.id)
+            .fetch_one(&app.db_pool)
+            .await
+            .unwrap();
+    assert_eq!(reason.as_deref(), Some("risky_refresh"));
+    let newest: (String, Option<String>, String) = sqlx::query_as(
+        "SELECT result, method, level FROM sign_in_attempts \
+         WHERE customer_id = $1 ORDER BY at DESC LIMIT 1",
+    )
+    .bind(customer.id)
+    .fetch_one(&app.db_pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        newest,
+        (
+            "refused".to_string(),
+            Some("refresh".to_string()),
+            "high".to_string()
+        )
     );
     app.cleanup().await.ok();
 }

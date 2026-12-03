@@ -74,7 +74,8 @@ pub struct Rules {
     /// Sign-ins from `countries_per_hour` countries or more within an hour
     pub countries_in_an_hour: u32,
     pub countries_per_hour: usize,
-    /// `failures_count` failed attempts or more in the 15 minutes before
+    /// `failures_count` failed attempts or more in the 15 minutes before, from the
+    /// same /24 or /48 network or the same device
     pub failures_before: u32,
     pub failures_count: usize,
     /// A recovery code as the second step
@@ -336,7 +337,29 @@ impl Check for CountriesInAnHour {
     }
 }
 
-/// `count` failed attempts or more in the 15 minutes before
+/// An IPv4 address written as IPv6 (`::ffff:a.b.c.d`) as the IPv4 address it is;
+/// any other address unchanged (`IpAddr::to_canonical` needs Rust 1.75)
+pub fn canonical_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
+        IpAddr::V4(_) => ip,
+    }
+}
+
+/// Whether two addresses are in the same /24 (IPv4) or /48 (IPv6): one office, or
+/// a phone changing address within its operator's range. An IPv4 address written
+/// as IPv6 (`::ffff:a.b.c.d`) counts as the IPv4 address it is.
+pub fn same_network(a: IpAddr, b: IpAddr) -> bool {
+    match (canonical_ip(a), canonical_ip(b)) {
+        (IpAddr::V4(a), IpAddr::V4(b)) => a.octets()[..3] == b.octets()[..3],
+        (IpAddr::V6(a), IpAddr::V6(b)) => a.segments()[..3] == b.segments()[..3],
+        _ => false,
+    }
+}
+
+/// `count` failed attempts or more in the 15 minutes before, from this attempt's
+/// network or device: wrong passwords typed elsewhere by someone else can't push
+/// the owner's sign-in up
 struct FailuresBefore {
     score: u32,
     count: usize,
@@ -345,9 +368,12 @@ struct FailuresBefore {
 impl Check for FailuresBefore {
     fn check(&self, history: &[Attempt], attempt: &Attempt) -> Option<Flag> {
         let since = attempt.at - Duration::minutes(FAILURE_WINDOW_MINUTES);
+        let near = |a: &Attempt| {
+            same_network(a.ip, attempt.ip) || (a.device.is_some() && a.device == attempt.device)
+        };
         let failures = history
             .iter()
-            .filter(|a| !a.succeeded && a.at >= since)
+            .filter(|a| !a.succeeded && a.at >= since && near(a))
             .count();
         (failures >= self.count).then_some(Flag {
             check: "failures_before",
@@ -621,6 +647,63 @@ mod tests {
 
         let older = [failed(2), failed(4), failed(20), usual(24)];
         assert_eq!(assess(&older, &usual(0)).flags, []);
+    }
+
+    #[test]
+    fn an_ipv4_address_written_as_ipv6_is_in_its_own_network_only() {
+        let plain: IpAddr = "203.0.113.7".parse().unwrap();
+        let mapped: IpAddr = "::ffff:203.0.113.9".parse().unwrap();
+        let elsewhere: IpAddr = "::ffff:192.0.2.50".parse().unwrap();
+        assert!(same_network(plain, mapped));
+        assert!(same_network(mapped, plain));
+        assert!(!same_network(mapped, elsewhere));
+    }
+
+    #[test]
+    fn only_failures_from_the_same_network_or_device_count() {
+        let failed = |ip: &str, device| Attempt {
+            ip: ip.parse().unwrap(),
+            device,
+            succeeded: false,
+            ..minutes_ago(2, brussels())
+        };
+        // someone else's wrong passwords, elsewhere, can't push the owner's score
+        let elsewhere = [
+            failed("192.0.2.50", device(9)),
+            failed("192.0.2.51", None),
+            failed("2001:db8::1", None),
+            usual(24),
+        ];
+        assert_eq!(assess(&elsewhere, &usual(0)).flags, []);
+
+        // the same /24 (an office, a phone changing address) or the same device count
+        let near = [
+            failed("203.0.113.8", None),
+            failed("203.0.113.200", device(9)),
+            failed("192.0.2.50", device(1)),
+            usual(24),
+        ];
+        assert_eq!(checks(&assess(&near, &usual(0))), ["failures_before"]);
+
+        let v6 = |ip: &str| Attempt {
+            ip: ip.parse().unwrap(),
+            ..usual(0)
+        };
+        let near_v6 = [
+            failed("2001:db8:1:2::1", None),
+            failed("2001:db8:1:ffff::1", None),
+            failed("2001:db8:1::9", None),
+            Attempt {
+                ip: "2001:db8:1::5".parse().unwrap(),
+                ..usual(24)
+            },
+        ];
+        // the same /48
+        assert_eq!(
+            checks(&assess(&near_v6, &v6("2001:db8:1::5"))),
+            ["failures_before"]
+        );
+        assert_eq!(assess(&near_v6[..3], &v6("2001:db8:2::5")).flags, []);
     }
 
     #[test]

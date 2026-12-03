@@ -466,7 +466,7 @@ mode = "act"                 # "monitor": record and score only; "off": record n
 geoip_path = "/var/lib/rcommerce/dbip-city-lite.mmdb"   # unset = places unknown
 geoip_auto_update = true     # download DB-IP Lite City when missing or a month old
 medium = 40                  # from this total the owner is e-mailed
-high = 70                    # from this total: extra step (customers), refused (staff)
+high = 70                    # from this total: extra step (customers), refused (staff), refresh ends the session
 new_device = 25              # each check's score; 0 turns the check off
 new_ip = 10
 new_country = 30
@@ -476,7 +476,7 @@ country_not_allowed = 40
 allowed_countries = []       # ISO codes, e.g. ["BE", "NL", "FR"]; empty = any country
 countries_in_an_hour = 40
 countries_per_hour = 3
-failures_before = 20         # failed attempts in the 15 minutes before
+failures_before = 20         # failed attempts in the 15 minutes before (same network or device)
 failures_count = 3
 recovery_code = 20
 

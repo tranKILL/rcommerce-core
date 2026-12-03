@@ -425,6 +425,30 @@ Se non era questa persona, qualcuno conosce la sua password: reimpostala e chiud
 {{ company_name }}
 '''
 
+[sign_in_blocked]
+subject = "Un accesso al tuo account è stato bloccato"
+heading = "Un accesso al tuo account è stato bloccato"
+intro = "Ciao {{ customer_name }}, qualcuno ha effettuato l'accesso al tuo account dipendente su {{ company_name }} con la tua password, da un luogo o un dispositivo che sembrava troppo rischioso. L'accesso è stato bloccato."
+when = "Quando"
+where = "Dove"
+device = "Browser o app"
+if_you = "Se sei stato tu (in viaggio, un nuovo telefono), accedi di nuovo da un luogo abituale o chiedi a un amministratore."
+not_you = "Se non sei stato tu, qualcuno conosce la tua password: cambiala subito."
+button = "Cambia la mia password"
+text = '''
+Ciao {{ customer_name }}, qualcuno ha effettuato l'accesso al tuo account dipendente su {{ company_name }} con la tua password, da un luogo o un dispositivo che sembrava troppo rischioso. L'accesso è stato bloccato.
+
+Quando: {{ when }}
+Dove: {{ place }} ({{ ip }})
+Browser o app: {{ device }}
+
+Se sei stato tu (in viaggio, un nuovo telefono), accedi di nuovo da un luogo abituale o chiedi a un amministratore.
+
+Se non sei stato tu, qualcuno conosce la tua password: cambiala subito. {{ security_url }}
+
+{{ company_name }}
+'''
+
 [stock_alert]
 subject = "Di nuovo disponibile: {{ product_name }}"
 heading = "Di nuovo disponibile"

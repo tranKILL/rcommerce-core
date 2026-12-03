@@ -118,6 +118,8 @@ pub enum RevokeReason {
     SignInDisowned,
     /// The owner signed out everywhere else, from another session
     SignedOutElsewhere,
+    /// A refresh looked too risky (a stolen refresh token used from far away)
+    RiskyRefresh,
 }
 
 impl RevokeReason {
@@ -132,6 +134,7 @@ impl RevokeReason {
             RevokeReason::SecondFactorAdded => "second_factor_added",
             RevokeReason::SignInDisowned => "sign_in_disowned",
             RevokeReason::SignedOutElsewhere => "signed_out_elsewhere",
+            RevokeReason::RiskyRefresh => "risky_refresh",
         }
     }
 }

@@ -22,6 +22,7 @@ use axum::extract::Request;
 use ipnet::IpNet;
 
 use rcommerce_core::config::RateLimitConfig;
+use rcommerce_core::services::sign_in_risk::canonical_ip;
 
 /// Resolved client IP, inserted into request extensions by
 /// [`client_ip_middleware`]. Consumers (rate limiters, login throttling,
@@ -127,8 +128,16 @@ impl ClientIpResolver {
     /// Resolve the client IP directly from a request's extensions and
     /// headers. Missing connection information maps to the unspecified
     /// address (all such requests share one limiter bucket), matching the
-    /// historical fail-closed behavior.
+    /// historical fail-closed behavior. An IPv4 client seen as IPv6
+    /// (`::ffff:a.b.c.d`, on a dual-stack listener) is given as its IPv4
+    /// address, so limits, logs and places treat it as one client.
     pub fn resolve_request(&self, request: &Request) -> std::result::Result<IpAddr, ClientIpError> {
+        self.resolve_raw(request).map(canonical_ip)
+    }
+
+    /// [`Self::resolve_request`] before IPv4 addresses written as IPv6 are
+    /// given as IPv4
+    fn resolve_raw(&self, request: &Request) -> std::result::Result<IpAddr, ClientIpError> {
         use axum::extract::ConnectInfo;
         use std::net::SocketAddr;
 
@@ -205,6 +214,17 @@ mod tests {
                 .unwrap(),
             ip("198.51.100.7")
         );
+    }
+
+    #[test]
+    fn an_ipv4_peer_written_as_ipv6_resolves_to_its_ipv4_address() {
+        use axum::extract::ConnectInfo;
+        use std::net::SocketAddr;
+        let r = resolver(&["10.0.0.0/8"]);
+        let mut request = Request::new(axum::body::Body::empty());
+        let peer: SocketAddr = "[::ffff:203.0.113.9]:4000".parse().unwrap();
+        request.extensions_mut().insert(ConnectInfo(peer));
+        assert_eq!(r.resolve_request(&request).unwrap(), ip(CLIENT));
     }
 
     #[test]

@@ -426,6 +426,30 @@ If it was not them, someone knows their password: reset it and end their session
 {{ company_name }}
 '''
 
+[sign_in_blocked]
+subject = "A sign-in to your account was blocked"
+heading = "A sign-in to your account was blocked"
+intro = "Hi {{ customer_name }}, someone signed in to your staff account at {{ company_name }} with your password, from a place or device that looked too risky. The sign-in was blocked."
+when = "When"
+where = "Where"
+device = "Browser or app"
+if_you = "If it was you (travelling, a new phone), sign in again from a usual place, or ask an administrator."
+not_you = "If it wasn't you, someone knows your password: change it now."
+button = "Change my password"
+text = '''
+Hi {{ customer_name }}, someone signed in to your staff account at {{ company_name }} with your password, from a place or device that looked too risky. The sign-in was blocked.
+
+When: {{ when }}
+Where: {{ place }} ({{ ip }})
+Browser or app: {{ device }}
+
+If it was you (travelling, a new phone), sign in again from a usual place, or ask an administrator.
+
+If it wasn't you, someone knows your password: change it now. {{ security_url }}
+
+{{ company_name }}
+'''
+
 [stock_alert]
 subject = "Back in stock: {{ product_name }}"
 heading = "Back in stock"

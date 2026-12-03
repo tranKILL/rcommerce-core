@@ -425,6 +425,30 @@ Dacă nu a fost această persoană, cineva îi cunoaște parola: resetați-o și
 {{ company_name }}
 '''
 
+[sign_in_blocked]
+subject = "O conectare la contul dumneavoastră a fost blocată"
+heading = "O conectare la contul dumneavoastră a fost blocată"
+intro = "Bună ziua, {{ customer_name }}, cineva s-a conectat cu parola dumneavoastră la contul de angajat de la {{ company_name }}, dintr-un loc sau de pe un dispozitiv care părea prea riscant. Conectarea a fost blocată."
+when = "Când"
+where = "Unde"
+device = "Browser sau aplicație"
+if_you = "Dacă ați fost dumneavoastră (în călătorie, un telefon nou), conectați-vă din nou dintr-un loc obișnuit sau adresați-vă unui administrator."
+not_you = "Dacă nu ați fost dumneavoastră, cineva vă cunoaște parola: schimbați-o acum."
+button = "Schimbă parola"
+text = '''
+Bună ziua, {{ customer_name }}, cineva s-a conectat cu parola dumneavoastră la contul de angajat de la {{ company_name }}, dintr-un loc sau de pe un dispozitiv care părea prea riscant. Conectarea a fost blocată.
+
+Când: {{ when }}
+Unde: {{ place }} ({{ ip }})
+Browser sau aplicație: {{ device }}
+
+Dacă ați fost dumneavoastră (în călătorie, un telefon nou), conectați-vă din nou dintr-un loc obișnuit sau adresați-vă unui administrator.
+
+Dacă nu ați fost dumneavoastră, cineva vă cunoaște parola: schimbați-o acum. {{ security_url }}
+
+{{ company_name }}
+'''
+
 [stock_alert]
 subject = "Din nou în stoc: {{ product_name }}"
 heading = "Din nou în stoc"

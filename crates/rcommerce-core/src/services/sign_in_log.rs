@@ -12,7 +12,9 @@ use sqlx::{PgPool, Row};
 use std::net::{IpAddr, Ipv4Addr};
 use uuid::Uuid;
 
-use crate::services::sign_in_risk::{Assessment, Attempt, Place, FAILURE_WINDOW_MINUTES};
+use crate::services::sign_in_risk::{
+    canonical_ip, Assessment, Attempt, Place, FAILURE_WINDOW_MINUTES,
+};
 use crate::Result;
 
 /// Attempts are kept this many days: the checks compare with this much history
@@ -65,16 +67,20 @@ pub struct Entry<'a> {
 }
 
 /// What the checks compare an attempt with, newest first: the account's successful
-/// sign-ins of the last [`KEPT_DAYS`] days, and its failed attempts of the last
+/// sign-ins of the last [`KEPT_DAYS`] days, but none disowned ("This wasn't me") nor
+/// any from a disowned sign-in's device, and its failed attempts of the last
 /// [`FAILURE_WINDOW_MINUTES`] (read apart, so many failures never push the sign-ins
-/// out). An account older than a day without a sign-in on record (dormant, or from
-/// before the log) gets one earlier sign-in of which nothing is known, so it is not
-/// taken for a first sign-in.
-pub async fn history(pool: &PgPool, customer_id: Uuid) -> Result<Vec<Attempt>> {
+/// out), only those from `near`'s network or device. An account older than a day
+/// without a sign-in on record (dormant, or from before the log) gets one earlier
+/// sign-in of which nothing is known, so it is not taken for a first sign-in.
+pub async fn history(pool: &PgPool, customer_id: Uuid, near: &Attempt) -> Result<Vec<Attempt>> {
     let sql = format!(
         "SELECT {ATTEMPT_COLUMNS} FROM sign_in_attempts \
-         WHERE customer_id = $1 AND result = 'succeeded' \
+         WHERE customer_id = $1 AND result = 'succeeded' AND disowned_at IS NULL \
            AND at > NOW() - make_interval(days => $2) \
+           AND (device_id IS NULL OR device_id NOT IN ( \
+                SELECT device_id FROM sign_in_attempts \
+                WHERE customer_id = $1 AND disowned_at IS NOT NULL AND device_id IS NOT NULL)) \
          ORDER BY at DESC LIMIT $3"
     );
     let rows = sqlx::query(&sql)
@@ -87,16 +93,21 @@ pub async fn history(pool: &PgPool, customer_id: Uuid) -> Result<Vec<Attempt>> {
     if history.is_empty() {
         history.extend(forgotten_sign_in(pool, customer_id).await?);
     }
+    // only the failures of `near`'s network or device count: read just those, so
+    // many failures from elsewhere can't push them out of the rows read
     let sql = format!(
         "SELECT {ATTEMPT_COLUMNS} FROM sign_in_attempts \
          WHERE customer_id = $1 AND result <> 'succeeded' \
            AND at > NOW() - make_interval(mins => $2) \
+           AND (device_id = $4 OR ip::inet <<= $5::cidr) \
          ORDER BY at DESC LIMIT $3"
     );
     let failures = sqlx::query(&sql)
         .bind(customer_id)
         .bind(FAILURE_WINDOW_MINUTES as i32)
         .bind(RECENT_FAILURES)
+        .bind(near.device)
+        .bind(network_cidr(near.ip))
         .fetch_all(pool)
         .await?;
     history.extend(failures.iter().map(attempt_of));
@@ -274,6 +285,14 @@ pub fn network_of(ip: &str) -> String {
     }
 }
 
+/// The /24 or /48 network of an address as CIDR text (`203.0.113.0/24`); an IPv4
+/// address written as IPv6 gets its IPv4 network
+fn network_cidr(ip: IpAddr) -> String {
+    let ip = canonical_ip(ip);
+    let bits = if ip.is_ipv4() { 24 } else { 48 };
+    format!("{}/{bits}", network_of(&ip.to_string()))
+}
+
 /// `Firefox · Windows` from a user agent; None when it names nothing known. E-mails
 /// show this, never the header itself (anyone can write anything in it).
 pub fn browser_summary(user_agent: &str) -> Option<String> {
@@ -357,8 +376,74 @@ pub async fn high_risk(
         .collect())
 }
 
+/// At most this many sign-in codes are e-mailed to an account in an hour
+pub const CODES_PER_HOUR: i64 = 10;
+
+/// A sign-in code e-mail's place under the hourly limit
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodeSlot {
+    /// Counted (the `sign_in_code_sent` event's id, to give it back with
+    /// [`release_code`] when no code goes out after all)
+    Reserved(Uuid),
+    /// [`CODES_PER_HOUR`] were sent in the last hour: seconds until the next may be
+    Full(i64),
+}
+
+/// Count a sign-in code e-mail to `customer_id` (event `sign_in_code_sent`), unless
+/// [`CODES_PER_HOUR`] were sent in the last hour. One account's checks run one at a
+/// time.
+pub async fn reserve_code(pool: &PgPool, customer_id: Uuid, ip: IpAddr) -> Result<CodeSlot> {
+    use crate::services::two_factor::events::SIGN_IN_CODE_SENT;
+    let mut tx = pool.begin().await?;
+    // each statement sees what the one holding the lock before committed
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('sign_in_code:' || $1::text, 0))")
+        .bind(customer_id)
+        .execute(&mut *tx)
+        .await?;
+    // the oldest of the last CODES_PER_HOUR codes of the hour, when there are as many
+    let wait: Option<i64> = sqlx::query_scalar(
+        "SELECT GREATEST(1, CEIL(EXTRACT(EPOCH FROM \
+                (created_at + interval '1 hour' - NOW()))))::bigint \
+         FROM security_events \
+         WHERE customer_id = $1 AND kind = $2 AND created_at > NOW() - interval '1 hour' \
+         ORDER BY created_at DESC OFFSET $3 LIMIT 1",
+    )
+    .bind(customer_id)
+    .bind(SIGN_IN_CODE_SENT)
+    .bind(CODES_PER_HOUR - 1)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some(wait) = wait {
+        return Ok(CodeSlot::Full(wait));
+    }
+    let id: Uuid = sqlx::query_scalar(
+        "INSERT INTO security_events (customer_id, kind, ip) VALUES ($1, $2, $3) RETURNING id",
+    )
+    .bind(customer_id)
+    .bind(SIGN_IN_CODE_SENT)
+    .bind(ip.to_string())
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(CodeSlot::Reserved(id))
+}
+
+/// Give back a slot [`reserve_code`] counted, for a code that was not sent
+pub async fn release_code(pool: &PgPool, slot: Uuid) -> Result<()> {
+    use crate::services::two_factor::events::SIGN_IN_CODE_SENT;
+    sqlx::query("DELETE FROM security_events WHERE id = $1 AND kind = $2")
+        .bind(slot)
+        .bind(SIGN_IN_CODE_SENT)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 /// "This wasn't me" links work this many days
-pub const DISOWN_DAYS: i32 = 14;
+pub const DISOWN_DAYS: i32 = 7;
 
 fn token_hash(token: &str) -> String {
     use sha2::Digest;
@@ -462,34 +547,55 @@ pub fn device_key(secret: &[u8]) -> Vec<u8> {
     mac.finalize().into_bytes().to_vec()
 }
 
-fn device_mac(key: &[u8], device: Uuid) -> HmacSha256 {
+/// How long a device token is good for, in days from the sign-in that gave it
+/// (each sign-in gives a new one)
+pub const DEVICE_TOKEN_DAYS: i64 = 180;
+
+fn device_mac(key: &[u8], device: Uuid, customer: Uuid, day: u32) -> HmacSha256 {
     // HMAC accepts keys of any length
     let mut mac = HmacSha256::new_from_slice(key).expect("HMAC takes any key length");
-    mac.update(b"rcommerce-device:");
+    mac.update(b"rcommerce-device:v2:");
     mac.update(device.as_bytes());
+    mac.update(customer.as_bytes());
+    mac.update(&day.to_be_bytes());
     mac
 }
 
-/// The token a client keeps to show it is `device` at its next sign-in: the id and a
-/// MAC with `key`, base64url
-pub fn device_token(key: &[u8], device: Uuid) -> String {
-    let tag = device_mac(key, device).finalize().into_bytes();
+/// Days since 1970-01-01
+fn day_number(at: DateTime<Utc>) -> i64 {
+    at.timestamp().div_euclid(86_400)
+}
+
+/// The token a client keeps to show it is `device` at `customer`'s next sign-in:
+/// the id, the day it was given and a MAC with `key` over them and the account,
+/// base64url. It names the device for that account only, for
+/// [`DEVICE_TOKEN_DAYS`].
+pub fn device_token(key: &[u8], device: Uuid, customer: Uuid, at: DateTime<Utc>) -> String {
+    let day = u32::try_from(day_number(at)).unwrap_or(0);
+    let tag = device_mac(key, device, customer, day)
+        .finalize()
+        .into_bytes();
     let mut bytes = device.as_bytes().to_vec();
+    bytes.extend_from_slice(&day.to_be_bytes());
     bytes.extend_from_slice(&tag[..DEVICE_MAC_BYTES]);
     URL_SAFE_NO_PAD.encode(bytes)
 }
 
-/// The device a token names, when its MAC is right
-pub fn device_of(key: &[u8], token: &str) -> Option<Uuid> {
+/// The device a token names for `customer` at `now`: its MAC is right, it was
+/// given to that account, at most [`DEVICE_TOKEN_DAYS`] ago (and not after
+/// tomorrow, for clocks a day off)
+pub fn device_of(key: &[u8], token: &str, customer: Uuid, now: DateTime<Utc>) -> Option<Uuid> {
     let bytes = URL_SAFE_NO_PAD.decode(token.trim()).ok()?;
-    if bytes.len() != 16 + DEVICE_MAC_BYTES {
+    if bytes.len() != 16 + 4 + DEVICE_MAC_BYTES {
         return None;
     }
     let device = Uuid::from_slice(&bytes[..16]).ok()?;
-    device_mac(key, device)
-        .verify_truncated_left(&bytes[16..])
+    let day = u32::from_be_bytes(bytes[16..20].try_into().ok()?);
+    device_mac(key, device, customer, day)
+        .verify_truncated_left(&bytes[20..])
         .ok()?;
-    Some(device)
+    let age = day_number(now) - i64::from(day);
+    (-1..=DEVICE_TOKEN_DAYS).contains(&age).then_some(device)
 }
 
 #[cfg(test)]
@@ -521,11 +627,27 @@ mod tests {
 
     #[test]
     fn device_tokens_name_their_device_and_refuse_changes() {
-        let device = Uuid::new_v4();
-        let token = device_token(b"key", device);
-        assert_eq!(device_of(b"key", &token), Some(device));
-        assert_eq!(device_of(b"other key", &token), None);
-        let forged = format!("{}A", &token[..token.len() - 1]);
-        assert_ne!(device_of(b"key", &forged), Some(device));
+        let (device, owner, now) = (Uuid::new_v4(), Uuid::new_v4(), Utc::now());
+        let token = device_token(b"key", device, owner, now);
+        assert_eq!(device_of(b"key", &token, owner, now), Some(device));
+        assert_eq!(device_of(b"other key", &token, owner, now), None);
+        let last = if token.ends_with('A') { 'E' } else { 'A' };
+        let forged = format!("{}{last}", &token[..token.len() - 1]);
+        assert_eq!(device_of(b"key", &forged, owner, now), None);
+    }
+
+    #[test]
+    fn device_tokens_belong_to_one_account_for_180_days() {
+        let (device, owner, other) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let now = Utc::now();
+        let token = device_token(b"key", device, owner, now);
+        // another account signing in on the same browser is on a new device
+        assert_eq!(device_of(b"key", &token, other, now), None);
+        let later = |days| now + chrono::Duration::days(days);
+        assert_eq!(device_of(b"key", &token, owner, later(180)), Some(device));
+        assert_eq!(device_of(b"key", &token, owner, later(181)), None);
+        // nor before the day it was given (a clock a day off is fine)
+        assert_eq!(device_of(b"key", &token, owner, later(-1)), Some(device));
+        assert_eq!(device_of(b"key", &token, owner, later(-2)), None);
     }
 }

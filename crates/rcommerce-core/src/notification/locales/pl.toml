@@ -425,6 +425,30 @@ Jeśli to nie była ta osoba, ktoś zna jej hasło: zresetuj je i zakończ jej s
 {{ company_name }}
 '''
 
+[sign_in_blocked]
+subject = "Zablokowano logowanie do Twojego konta"
+heading = "Zablokowano logowanie do Twojego konta"
+intro = "Dzień dobry, {{ customer_name }}! Ktoś zalogował się Twoim hasłem do Twojego konta pracownika w {{ company_name }} z miejsca lub urządzenia, które wydało się zbyt ryzykowne. Logowanie zostało zablokowane."
+when = "Kiedy"
+where = "Gdzie"
+device = "Przeglądarka lub aplikacja"
+if_you = "Jeśli to Ty (w podróży, nowy telefon), zaloguj się ponownie ze zwykłego miejsca lub zwróć się do administratora."
+not_you = "Jeśli to nie Ty, ktoś zna Twoje hasło: zmień je teraz."
+button = "Zmień moje hasło"
+text = '''
+Dzień dobry, {{ customer_name }}! Ktoś zalogował się Twoim hasłem do Twojego konta pracownika w {{ company_name }} z miejsca lub urządzenia, które wydało się zbyt ryzykowne. Logowanie zostało zablokowane.
+
+Kiedy: {{ when }}
+Gdzie: {{ place }} ({{ ip }})
+Przeglądarka lub aplikacja: {{ device }}
+
+Jeśli to Ty (w podróży, nowy telefon), zaloguj się ponownie ze zwykłego miejsca lub zwróć się do administratora.
+
+Jeśli to nie Ty, ktoś zna Twoje hasło: zmień je teraz. {{ security_url }}
+
+{{ company_name }}
+'''
+
 [stock_alert]
 subject = "Znów dostępne: {{ product_name }}"
 heading = "Znów dostępne"

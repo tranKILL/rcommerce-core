@@ -39,6 +39,14 @@ pub const SIGN_IN_DISOWNED: &str = "sign_in_disowned";
 /// A staff member exported the marketing e-mail list (`detail.audience`, `lang`,
 /// `rows`)
 pub const MARKETING_EXPORT: &str = "marketing_export";
+/// A sign-in code was e-mailed to the account (a high-risk sign-in without a
+/// second factor)
+pub const SIGN_IN_CODE_SENT: &str = "sign_in_code_sent";
+/// An admin looked at the account's sign-in attempts (`actor_id` = the admin)
+pub const SIGN_INS_VIEWED: &str = "sign_ins_viewed";
+/// An admin looked at the store's high-risk sign-in attempts (the admin's own
+/// account; `detail.before`, `limit`)
+pub const RISKY_SIGN_INS_VIEWED: &str = "risky_sign_ins_viewed";
 
 /// Events the account's owner is told about by e-mail: changes to how they sign in
 pub const NOTIFIED: [&str; 8] = [

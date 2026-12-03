@@ -168,13 +168,16 @@ pub struct RefreshTokenRequest {
 }
 
 /// Refresh token response. The presented refresh token is used up: the client keeps
-/// `refresh_token` for the next refresh.
+/// `refresh_token` for the next refresh, and `device_token` (the device token it
+/// sent, renewed for another 180 days) in place of its old one.
 #[derive(Debug, Serialize)]
 pub struct RefreshTokenResponse {
     pub access_token: String,
     pub refresh_token: String,
     pub token_type: String,
     pub expires_in: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_token: Option<String>,
 }
 
 /// Change password request (signed-in customer)
@@ -226,7 +229,7 @@ pub struct ResendVerificationResponse {
 /// password, imported account without a local password, and missing password
 /// are indistinguishable (including in response time — see
 /// [`verify_against_dummy`]).
-fn unauthorized() -> Response {
+pub(crate) fn unauthorized() -> Response {
     Error::unauthorized("Invalid email or password").into_response()
 }
 
@@ -247,6 +250,20 @@ pub(crate) fn login_throttled(retry_after: u64) -> Response {
         response.headers_mut().insert(header::RETRY_AFTER, value);
     }
     response
+}
+
+/// [`rcommerce_core::services::AuthService::verify_password`] on a blocking
+/// thread, so other work can go on meanwhile
+async fn verify_off_thread(
+    state: &AppState,
+    password: &str,
+    hash: &str,
+) -> rcommerce_core::Result<(bool, bool)> {
+    let auth = state.auth_service.clone();
+    let (password, hash) = (password.to_string(), hash.to_string());
+    tokio::task::spawn_blocking(move || auth.verify_password(&password, &hash))
+        .await
+        .map_err(|e| Error::internal(format!("Password check stopped: {e}")))?
 }
 
 /// Verify the offered password against the eagerly-created dummy hash so
@@ -327,18 +344,27 @@ pub async fn login(
     };
 
     // Verify the password before revealing anything else about the account
-    // (verification status, imported status, existence).
-    let (valid, needs_rehash) = state
-        .auth_service
-        .verify_password(&payload.password, &password_hash)
-        .map_err(|e| e.into_response())?;
-
-    let client = crate::routes::sign_in_watch::Client::of(&state, ip, &headers);
+    // (verification status, imported status, existence). The sign-in is judged
+    // meanwhile, whatever the password: its queries hide under the hash check, so
+    // the time taken tells neither a right password nor a refusal.
+    let client = crate::routes::sign_in_watch::Client::of(ip, &headers);
+    let (checked, judgement) = tokio::join!(
+        verify_off_thread(&state, &payload.password, &password_hash),
+        crate::routes::two_factor::judge_password_sign_in(&state, &customer, &client),
+    );
+    let (valid, needs_rehash) = checked.map_err(|e| e.into_response())?;
     if !valid {
         let outcome = rcommerce_core::services::sign_in_log::Outcome::WrongPassword;
-        crate::routes::sign_in_watch::failed(&state, &customer, &client, outcome);
+        let assessment = judgement.assessment.clone();
+        crate::routes::sign_in_watch::failed(&state, &customer, &client, outcome, assessment);
         return Err(unauthorized());
     }
+
+    // A high-risk staff sign-in ends here, answered as a wrong password (before
+    // anything else would show the password was right)
+    let assessment = crate::routes::two_factor::refuse_risky_staff_password(
+        &state, &customer, &client, judgement,
+    )?;
 
     // The pair's failures are cleared once the sign-in is complete (after the second
     // step when there is one: see `two_factor::after_password`), so a right password
@@ -379,7 +405,14 @@ pub async fn login(
     }
 
     // Tokens, or the second step (accounts with a second factor, staff without one)
-    crate::routes::two_factor::after_password(&state, customer, payload.remember_me, client).await
+    crate::routes::two_factor::after_password(
+        &state,
+        customer,
+        payload.remember_me,
+        client,
+        assessment,
+    )
+    .await
 }
 
 /// Open a session and give the tokens of a successful sign-in; `how` records the
@@ -627,6 +660,8 @@ async fn rotate_refresh_token(
 /// presenting a used one ends its session.
 pub async fn refresh_token(
     State(state): State<AppState>,
+    client_ip: Option<axum::Extension<ClientIp>>,
+    headers: axum::http::HeaderMap,
     Json(payload): Json<RefreshTokenRequest>,
 ) -> Result<Json<RefreshTokenResponse>, Error> {
     let claims = refresh_claims(&state, &payload.refresh_token)?;
@@ -639,6 +674,16 @@ pub async fn refresh_token(
         .ok_or_else(|| Error::unauthorized("Customer not found"))?;
 
     let (refresh_token, session) = rotate_refresh_token(&state, &claims).await?;
+    // Scored like a sign-in: a high-risk refresh (a stolen token used from far
+    // away) ends its session
+    let ip = client_ip
+        .map(|ext| ext.0.ip())
+        .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
+    let client = crate::routes::sign_in_watch::Client::of(ip, &headers);
+    let session_id = session.session_id;
+    if crate::routes::sign_in_watch::refresh_refused(&state, &customer, &client, session_id).await {
+        return Err(Error::unauthorized("Sign in again"));
+    }
     let mfa = session.mfa;
     // Staff who must use a second factor keep only sessions opened with one
     if !mfa && crate::routes::two_factor::staff_required(&state, &customer).await? {
@@ -653,11 +698,13 @@ pub async fn refresh_token(
             .auth_service
             .issue_access_token(claims.sub, &customer.email, &customer.role, &how)?;
 
+    let device_token = client.renewed_device_token(&state, customer.id);
     Ok(Json(RefreshTokenResponse {
         access_token,
         refresh_token,
         token_type: "Bearer".to_string(),
         expires_in: state.auth_service.access_token_lifetime_secs(),
+        device_token,
     }))
 }
 
@@ -767,6 +814,7 @@ async fn replace_password(
         refresh_token,
         token_type: "Bearer".to_string(),
         expires_in: state.auth_service.access_token_lifetime_secs(),
+        device_token: None,
     })
 }
 

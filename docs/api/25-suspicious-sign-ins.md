@@ -37,7 +37,7 @@ hide the sign-ins.
 | `impossible_travel` | 50 | the trip from the last successful sign-in's place would be faster than `max_speed_kmh` (1000), for places 100 km or more apart |
 | `country_not_allowed` | 40 | the country is not in `allowed_countries` (ISO codes, e.g. `["BE", "NL", "FR"]`; empty by default, which allows any) |
 | `countries_in_an_hour` | 40 | this sign-in makes `countries_per_hour` (3) countries or more within an hour (2 is ordinary near a border) |
-| `failures_before` | 20 | `failures_count` (3) failed attempts or more in the 15 minutes before |
+| `failures_before` | 20 | `failures_count` (3) failed attempts or more in the 15 minutes before, from the same /24 (IPv4) or /48 (IPv6) network or the same device: someone else's wrong passwords typed elsewhere don't push the owner's sign-in up |
 | `recovery_code` | 20 | a recovery code was the second step |
 
 The total gives the level: `medium` from 40, `high` from 70 (`medium`, `high`).
@@ -51,14 +51,15 @@ place checks silent; the device and address checks still count.
 |---|---|---|
 | `low` | signed in | signed in |
 | `medium` | signed in, owner e-mailed | signed in, owner e-mailed |
-| `high` | the second factor; without one, a code e-mailed to the account | refused, admins alerted |
+| `high` | the second factor; without one, a code e-mailed to the account | refused, admins and the owner alerted |
 
 **The owner's e-mail** (medium or high, once signed in) names the time, place,
 address and browser, in the account's language: one per account and address every 10
 minutes. The browser is named from the `User-Agent` header (`Firefox · Windows`),
 never quoted: anyone can write anything in it. Its "This wasn't me" link opens
-`{storefront_url}/account/not-me?token=…`; that page asks the owner to confirm, then
-calls `POST /auth/sign-in/disown`.
+`{storefront_url}/account/not-me#token=…`: the token comes after `#`, which browsers
+never send to a server, so it stays out of access logs and `Referer` headers. That
+page reads it, asks the owner to confirm, then calls `POST /auth/sign-in/disown`.
 
 **High, customers.** An account with a second factor gets the usual second step
 (`second_factor_required`, see `14-two-factor.md`). An account without one gets a
@@ -74,37 +75,70 @@ with a new code. Wrong codes count against the login throttle and, like authenti
 codes, against the account whatever the address (after 10 in a row codes wait 15
 minutes, doubling each time; `429`), and are recorded as wrong second steps.
 
+At most 10 codes an hour are e-mailed to an account, whatever the addresses asking
+(event `sign_in_code_sent` in the security log; a code that could not be prepared
+does not count); past that, a sign-in needing one waits:
+
+```json
+429 {"error": {"code": "sign_in_code_limit", "message": "..."}}   Retry-After: <seconds>
+```
+
 A store without e-mail (`notification_service` not configured) cannot send the code:
 the sign-in then goes on, recorded as high risk.
 
 **High, staff.** Refused, whatever the proof (a password and second factor, or a
-passkey alone). A recovery code given as the second step is judged again with its
-score, from the address it came from, before it is used (a refused staff member
-keeps it):
+passkey alone). At the password step the answer is the one of a wrong password
+(`401 Invalid email or password`), given before anything else that would show the
+password was right (an unverified e-mail, a second step): whoever tried learns
+nothing. Nor does the time taken: every password sign-in of a known account is
+assessed while its password hash is checked, whatever the password, so the
+assessment's queries hide under the hash check. A refusal after a second step or a passkey (which already showed it) says
+so; a recovery code given as the second step is judged again with its score, from
+the address it came from, before it is used (a refused staff member keeps it):
 
 ```json
 403 {"error": {"code": "sign_in_refused", "message": "This sign-in was blocked to protect the account: ask an administrator"}}
 ```
 
-The attempt is recorded as `refused`, and `[notifications] admin_email` gets an alert
-with the account, place, browser and the checks that fired (one per account every 10
-minutes; every refusal is recorded).
+The attempt is recorded as `refused` (in the background at the password step), and
+`[notifications] admin_email` gets an alert with the account, place, browser and the
+checks that fired. The staff member is e-mailed too ("A sign-in to your account was
+blocked", in their language): if it wasn't them, someone knows the password, which
+they change. One alert and one e-mail per account every 10 minutes; every refusal is
+recorded.
 
 The sign-in that ends a staff member's enrolment (the first second factor added with
 the setup token) is recorded like any other and gives a device token.
 
 **Failed attempts** (a wrong password, a wrong second step) are recorded in the
 background, so a known account answers as fast as an unknown e-mail. They count in
-`failures_before` for the next sign-in.
+`failures_before` for the next sign-in from their network or device. An IPv4 address
+seen as IPv6 (`::ffff:a.b.c.d`, on a dual-stack listener) counts as the IPv4 address
+it is.
+
+**Refreshing a session** (`POST /auth/refresh`) is scored too, against the account's
+sign-ins; send `X-Device-Token` with it. A high-risk refresh (a stolen refresh token
+used from far away) ends the session (`revoked_reason` `risky_refresh`, its access
+tokens with it) and answers `401`; it is recorded as `refused` with method `refresh`.
+Other refreshes are not recorded: they are no sign-ins, and their addresses don't
+become the account's known ones. In `monitor` mode refreshes are scored in the
+background and a high-risk one is only logged. A refresh sent with a valid device
+token answers it renewed for another 180 days (`device_token`): keep it in place of
+the old one, so a device stays known while its sessions go on.
 
 ## The device token
 
 A device is known by a token the API gives at each sign-in, in the answer's
 `device_token` field (`POST /auth/login`, the second steps, the passkey sign-in and
-the e-mailed code). The app keeps it and sends it back on later sign-ins in the
-`X-Device-Token` header; a missing, unknown or altered token is a new device, which
-gets a new token. The token is the device's random id signed with the JWT secret:
-changing `security.jwt.secret` makes every device new once.
+the e-mailed code). The app keeps it and sends it back on the account's later
+sign-ins and refreshes in the `X-Device-Token` header. The token is the device's
+random id, the account and the day it was given, signed with a key derived from the
+JWT secret. It names the device for that account only, for 180 days: each sign-in
+gives a new one. A missing, altered or older token, or one given to another account,
+is a new device, which gets a new id: two accounts signing in on one browser get a
+device id each, so nothing ties them together. An app shared by several accounts
+keeps one token per account. Changing `security.jwt.secret` makes every device new
+once.
 
 The API sets no cookie for it (CORS runs without credentials). Keep the token next to
 the refresh token: in the app's private storage on mobile, in local storage on the web.
@@ -126,12 +160,14 @@ before the next password sign-in), pending sign-in steps are dropped, and the se
 factors (passkeys, authenticator app, recovery codes) added since that sign-in are
 removed: whoever signed in may have added one. Those the account had before stay, so
 someone who only reads the mailbox cannot use the link and a reset to sign in
-without them. The event
+without them. The disowned sign-in, and every sign-in from its device, stop counting
+among the account's known ones: if whoever it was gets the new password, their next
+sign-in is new again. The event
 `sign_in_disowned` is written to the security log with the address the link was used
 from.
 
 Answers `{"password_reset_required": true}`, or `404` when the link was already used
-or is more than 14 days old.
+or its sign-in is more than 7 days old.
 
 ### `GET /customers/me/security/sign-ins` (JWT)
 
@@ -160,7 +196,11 @@ true here): whoever holds a session learns no more of the owner's whereabouts.
 
 ### `POST /customers/me/security/sign-out-others` (JWT)
 
-Ends every session of the account except the one asking: `{"ended": 3}`.
+Ends every session of the account except the one asking: `{"ended": 3}`. Needs a
+recent proof of identity, as adding a second factor does (a sign-in or
+`/auth/reauth*` in the last 5 minutes; a refreshed access token is none): `403
+reauth_required` otherwise. Whoever took over a session can't lock the owner's
+devices out with it.
 
 ### Admin routes (admins only)
 
@@ -168,6 +208,10 @@ Ends every session of the account except the one asking: `{"ended": 3}`.
 |---|---|
 | `GET /admin/staff/:id/sign-ins` | `{"email": "...", "sign_ins": [...]}`: the account's address and latest 100 attempts, as above but with full addresses for 30 days; `404` for an unknown account |
 | `GET /admin/security/sign-ins?limit=&before=` | `{"sign_ins": [...]}`: the store's high-risk attempts, newest first, each with `customer_id`, `email` and `staff`. `limit` 1–200 (default 50); `before` = the `at` of the last one seen, for the next page |
+
+Each look is written to the security log: `sign_ins_viewed` on the account looked at
+(`actor_id` = the admin), `risky_sign_ins_viewed` on the admin's own account (with
+`limit` and `before`).
 
 ## Places: the GeoIP database
 
@@ -178,9 +222,11 @@ Places come from a local database file in the MaxMind format: DB-IP Lite City
   can reach `high` (the API warns at start in `act` mode).
 - `geoip_auto_update = true` (default): once a day the API checks the file, and
   downloads this month's DB-IP Lite City to `geoip_path` when the file is missing or
-  older than 32 days (one store instance at a time). The download is over HTTPS only,
-  limited in size, checked, written beside the file under a new name and renamed
-  over it. Stores of one process naming the same file share one copy in memory.
+  older than 32 days (one store instance at a time). The download is over HTTPS only
+  and goes to disk as it comes (at most 256 MB), is unpacked from disk beside the
+  file (at most 512 MB), checked, and renamed over it; the files left on the way are
+  removed whatever happens. Stores of one process naming the same file share one copy
+  in memory.
 - Set it to `false` to manage the file yourself (GeoLite2 needs a MaxMind account).
   The file is read again when it changes.
 

@@ -8,6 +8,7 @@
 use chrono::{Datelike, Utc};
 use maxminddb::{geoip2, Reader};
 use std::collections::HashMap;
+use std::fs::File;
 use std::io::Read;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -123,34 +124,68 @@ fn dbip_lite_url(year: i32, month: u32) -> String {
     format!("https://download.db-ip.com/free/dbip-city-lite-{year}-{month:02}.mmdb.gz")
 }
 
-/// The largest download accepted (DB-IP Lite City is about 130 MB packed)
-const MAX_PACKED: usize = 512 * 1024 * 1024;
+/// The largest download accepted (a few times the size of DB-IP Lite City)
+const MAX_PACKED: u64 = 256 * 1024 * 1024;
 
 /// The largest database accepted once unpacked
-const MAX_UNPACKED: u64 = 1024 * 1024 * 1024;
+const MAX_UNPACKED: u64 = 512 * 1024 * 1024;
 
-/// The body of `response`, refused past [`MAX_PACKED`] bytes
-async fn capped_body(mut response: reqwest::Response) -> Result<Vec<u8>> {
-    let mut body = Vec::new();
+/// A file beside the database with a name of its own, removed when dropped (once
+/// renamed, there is nothing left to remove)
+struct TempFile(PathBuf);
+
+impl TempFile {
+    /// `<path without extension>.<what>-<random>`
+    fn beside(path: &Path, what: &str) -> Self {
+        Self(path.with_extension(format!("{what}-{}", uuid::Uuid::new_v4().simple())))
+    }
+
+    /// Create it, new (never through a link left there)
+    fn create(&self) -> std::io::Result<std::fs::File> {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&self.0)
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Write the body of `response` to `to`, refused past [`MAX_PACKED`] bytes: the
+/// download goes to disk as it comes, never whole into memory
+async fn save_body(mut response: reqwest::Response, to: &TempFile) -> Result<()> {
+    use tokio::io::AsyncWriteExt;
+    let mut file = tokio::fs::File::from_std(to.create()?);
+    let mut written: u64 = 0;
     while let Some(chunk) = response.chunk().await? {
-        if body.len() + chunk.len() > MAX_PACKED {
+        written += chunk.len() as u64;
+        if written > MAX_PACKED {
             return Err(Error::validation("GeoIP download too large"));
         }
-        body.extend_from_slice(&chunk);
+        file.write_all(&chunk).await?;
     }
-    Ok(body)
+    file.flush().await?;
+    Ok(())
 }
 
 /// Download this month's DB-IP Lite City database (last month's while this month's
-/// is not out yet) to `path`, over HTTPS only and within size limits. It is checked,
-/// then written beside `path` and renamed over it, so readers never see half a
-/// file. Returns the address it came from.
+/// is not out yet) to `path`, over HTTPS only and within size limits. It goes to a
+/// file beside `path`, is unpacked to another and checked, then renamed over
+/// `path`, so readers never see half a file; the files left on the way are removed
+/// whatever happens. Returns the address it came from.
 pub async fn download_dbip_lite(path: &Path) -> Result<String> {
     let client = reqwest::Client::builder()
         .https_only(true)
         .redirect(reqwest::redirect::Policy::limited(3))
         .timeout(Duration::from_secs(600))
         .build()?;
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        tokio::fs::create_dir_all(dir).await?;
+    }
     let today = Utc::now().date_naive();
     let last_month = today - chrono::Months::new(1);
     for day in [today, last_month] {
@@ -159,8 +194,10 @@ pub async fn download_dbip_lite(path: &Path) -> Result<String> {
         if response.status() == reqwest::StatusCode::NOT_FOUND {
             continue;
         }
-        let packed = capped_body(response.error_for_status()?).await?;
+        let packed = TempFile::beside(path, "download");
+        save_body(response.error_for_status()?, &packed).await?;
         let path = path.to_path_buf();
+        // `packed` goes with the job, and is removed when it ends
         tokio::task::spawn_blocking(move || unpack_into(&packed, &path))
             .await
             .map_err(|e| Error::internal(format!("GeoIP unpacking stopped: {e}")))??;
@@ -171,31 +208,54 @@ pub async fn download_dbip_lite(path: &Path) -> Result<String> {
     ))
 }
 
-/// Unpack a gzipped database, check it reads, and put it at `path`
-fn unpack_into(packed: &[u8], path: &Path) -> Result<()> {
-    use std::io::Write;
-    let mut bytes = Vec::new();
-    flate2::read::GzDecoder::new(packed)
-        .take(MAX_UNPACKED + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_UNPACKED {
+/// Unpack the gzipped database `packed` beside `path` (within [`MAX_UNPACKED`]),
+/// check it reads, and rename it over `path`
+fn unpack_into(packed: &TempFile, path: &Path) -> Result<()> {
+    let part = TempFile::beside(path, "part");
+    let mut out = part.create()?;
+    let gz = flate2::read::GzDecoder::new(std::io::BufReader::new(File::open(&packed.0)?));
+    let unpacked = std::io::copy(&mut gz.take(MAX_UNPACKED + 1), &mut out)?;
+    if unpacked > MAX_UNPACKED {
         return Err(Error::validation("GeoIP database too large"));
     }
-    Reader::from_source(bytes.as_slice())
+    out.sync_all()?;
+    drop(out);
+    Reader::open_readfile(&part.0)
         .map_err(|e| Error::validation(format!("Not a GeoIP database: {e}")))?;
-    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-        std::fs::create_dir_all(dir)?;
-    }
-    // a name of its own, created new (never through a link left there)
-    let part = path.with_extension(format!("part-{}", uuid::Uuid::new_v4().simple()));
-    let written = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&part)
-        .and_then(|mut f| f.write_all(&bytes).and_then(|_| f.sync_all()));
-    if let Err(e) = written.and_then(|_| std::fs::rename(&part, path)) {
-        let _ = std::fs::remove_file(&part);
-        return Err(e.into());
-    }
+    std::fs::rename(&part.0, path)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A new empty directory
+    fn scratch() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("geoip-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn gzipped(bytes: &[u8]) -> Vec<u8> {
+        use std::io::Write;
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gz.write_all(bytes).unwrap();
+        gz.finish().unwrap()
+    }
+
+    #[test]
+    fn a_download_that_is_no_database_is_refused_and_leaves_nothing_behind() {
+        let dir = scratch();
+        let path = dir.join("city.mmdb");
+        for body in [gzipped(b"not a database"), b"not even gzip".to_vec()] {
+            let packed = TempFile::beside(&path, "download");
+            std::fs::write(&packed.0, body).unwrap();
+            assert!(unpack_into(&packed, &path).is_err());
+            drop(packed);
+            let left: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
+            assert!(left.is_empty(), "{left:?}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

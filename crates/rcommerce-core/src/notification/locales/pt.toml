@@ -425,6 +425,30 @@ Se não foi essa pessoa, alguém sabe a palavra-passe: reponha-a e termine as se
 {{ company_name }}
 '''
 
+[sign_in_blocked]
+subject = "Um início de sessão na sua conta foi bloqueado"
+heading = "Um início de sessão na sua conta foi bloqueado"
+intro = "Olá {{ customer_name }}, alguém iniciou sessão na sua conta de funcionário em {{ company_name }} com a sua palavra-passe, a partir de um local ou dispositivo que parecia demasiado arriscado. O início de sessão foi bloqueado."
+when = "Quando"
+where = "Onde"
+device = "Navegador ou aplicação"
+if_you = "Se foi você (em viagem, um telemóvel novo), inicie sessão novamente a partir de um local habitual ou fale com um administrador."
+not_you = "Se não foi você, alguém sabe a sua palavra-passe: altere-a já."
+button = "Alterar a minha palavra-passe"
+text = '''
+Olá {{ customer_name }}, alguém iniciou sessão na sua conta de funcionário em {{ company_name }} com a sua palavra-passe, a partir de um local ou dispositivo que parecia demasiado arriscado. O início de sessão foi bloqueado.
+
+Quando: {{ when }}
+Onde: {{ place }} ({{ ip }})
+Navegador ou aplicação: {{ device }}
+
+Se foi você (em viagem, um telemóvel novo), inicie sessão novamente a partir de um local habitual ou fale com um administrador.
+
+Se não foi você, alguém sabe a sua palavra-passe: altere-a já. {{ security_url }}
+
+{{ company_name }}
+'''
+
 [stock_alert]
 subject = "De novo em stock: {{ product_name }}"
 heading = "De novo em stock"

@@ -425,6 +425,30 @@ Si no fue esa persona, alguien conoce su contraseña: restablézcala y cierre su
 {{ company_name }}
 '''
 
+[sign_in_blocked]
+subject = "Se ha bloqueado un inicio de sesión en su cuenta"
+heading = "Se ha bloqueado un inicio de sesión en su cuenta"
+intro = "Hola, {{ customer_name }}: alguien ha iniciado sesión en su cuenta de empleado de {{ company_name }} con su contraseña, desde un lugar o dispositivo que parecía demasiado arriesgado. El inicio de sesión se ha bloqueado."
+when = "Cuándo"
+where = "Dónde"
+device = "Navegador o aplicación"
+if_you = "Si ha sido usted (de viaje, un teléfono nuevo), vuelva a iniciar sesión desde un lugar habitual o consulte a un administrador."
+not_you = "Si no ha sido usted, alguien conoce su contraseña: cámbiela ahora."
+button = "Cambiar mi contraseña"
+text = '''
+Hola, {{ customer_name }}: alguien ha iniciado sesión en su cuenta de empleado de {{ company_name }} con su contraseña, desde un lugar o dispositivo que parecía demasiado arriesgado. El inicio de sesión se ha bloqueado.
+
+Cuándo: {{ when }}
+Dónde: {{ place }} ({{ ip }})
+Navegador o aplicación: {{ device }}
+
+Si ha sido usted (de viaje, un teléfono nuevo), vuelva a iniciar sesión desde un lugar habitual o consulte a un administrador.
+
+Si no ha sido usted, alguien conoce su contraseña: cámbiela ahora. {{ security_url }}
+
+{{ company_name }}
+'''
+
 [stock_alert]
 subject = "De nuevo en stock: {{ product_name }}"
 heading = "De nuevo en stock"

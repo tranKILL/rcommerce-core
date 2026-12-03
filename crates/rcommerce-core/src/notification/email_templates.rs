@@ -446,6 +446,35 @@ impl EmailNotificationFactory {
         Self::create_notification(recipient_email, &template, vars, branding)
     }
 
+    /// Tell staff members that a sign-in to their account with the right password
+    /// was refused for its risk (when, where, which browser): if it wasn't them,
+    /// someone knows the password and they change it (`security_url`)
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign_in_blocked(
+        recipient_email: &str,
+        customer_name: &str,
+        when: &str,
+        place: &str,
+        ip: &str,
+        device: &str,
+        security_url: &str,
+        branding: &crate::config::BrandingConfig,
+        locale: &str,
+    ) -> Result<Notification> {
+        let template = NotificationTemplate::load_localized("sign_in_blocked_html", locale)?;
+        let mut vars = TemplateVariables::new();
+        vars.insert("customer_name", customer_name);
+        vars.insert("when", when);
+        vars.insert("place", place);
+        vars.insert("ip", ip);
+        vars.insert("device", device);
+        vars.insert("security_url", security_url);
+        vars.insert("company_name", &branding.name);
+        vars.insert("support_email", &branding.support_email);
+        vars.insert("accent_color", &branding.accent_color);
+        Self::create_notification(recipient_email, &template, vars, branding)
+    }
+
     /// Tell a customer that a product they asked about is in stock at a branch
     /// (`location_name`), at least `quantity` of it
     #[allow(clippy::too_many_arguments)]

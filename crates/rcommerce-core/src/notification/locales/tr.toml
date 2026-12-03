@@ -425,6 +425,30 @@ Giriş yapan bu kişi değilse şifresini başka biri biliyor: şifreyi sıfırl
 {{ company_name }}
 '''
 
+[sign_in_blocked]
+subject = "Hesabınıza yapılan bir giriş engellendi"
+heading = "Hesabınıza yapılan bir giriş engellendi"
+intro = "Merhaba {{ customer_name }}, biri {{ company_name }} personel hesabınıza şifrenizle, fazla riskli görünen bir yerden veya cihazdan giriş yaptı. Giriş engellendi."
+when = "Ne zaman"
+where = "Nerede"
+device = "Tarayıcı veya uygulama"
+if_you = "Giriş yapan sizseniz (seyahatte, yeni bir telefon), alışık olduğunuz bir yerden yeniden giriş yapın veya bir yöneticiye başvurun."
+not_you = "Siz değilseniz şifrenizi başka biri biliyor: hemen değiştirin."
+button = "Şifremi değiştir"
+text = '''
+Merhaba {{ customer_name }}, biri {{ company_name }} personel hesabınıza şifrenizle, fazla riskli görünen bir yerden veya cihazdan giriş yaptı. Giriş engellendi.
+
+Ne zaman: {{ when }}
+Nerede: {{ place }} ({{ ip }})
+Tarayıcı veya uygulama: {{ device }}
+
+Giriş yapan sizseniz (seyahatte, yeni bir telefon), alışık olduğunuz bir yerden yeniden giriş yapın veya bir yöneticiye başvurun.
+
+Siz değilseniz şifrenizi başka biri biliyor: hemen değiştirin. {{ security_url }}
+
+{{ company_name }}
+'''
+
 [stock_alert]
 subject = "Yeniden stokta: {{ product_name }}"
 heading = "Yeniden stokta"

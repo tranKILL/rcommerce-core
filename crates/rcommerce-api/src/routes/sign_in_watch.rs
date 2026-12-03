@@ -22,7 +22,7 @@ use rcommerce_core::config::SuspiciousLoginMode;
 use rcommerce_core::models::Customer;
 use rcommerce_core::notification::{i18n, EmailNotificationFactory};
 use rcommerce_core::services::auth_session::{self, RevokeReason};
-use rcommerce_core::services::sign_in_log::{self, Entry, Outcome};
+use rcommerce_core::services::sign_in_log::{self, CodeSlot, Entry, Outcome};
 use rcommerce_core::services::sign_in_risk::{Assessment, Assessor, Attempt, Level, Place};
 use rcommerce_core::services::two_factor::{
     self,
@@ -34,28 +34,56 @@ use rcommerce_core::Error;
 /// The header a client sends its device token in
 pub(crate) const DEVICE_HEADER: &str = "x-device-token";
 
-/// Who is signing in: the address, the device (when its token is valid) and the
-/// browser or app
+/// Who is signing in: the address, the device token sent (if any) and the browser
+/// or app
 #[derive(Debug, Clone)]
 pub(crate) struct Client {
     pub ip: IpAddr,
-    pub device: Option<Uuid>,
+    device_token: Option<String>,
     pub user_agent: Option<String>,
 }
 
 impl Client {
     /// The client of a request from `ip`
-    pub(crate) fn of(state: &AppState, ip: IpAddr, headers: &HeaderMap) -> Self {
-        let user_agent = headers
-            .get(axum::http::header::USER_AGENT)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string);
+    pub(crate) fn of(ip: IpAddr, headers: &HeaderMap) -> Self {
+        let header = |name| {
+            headers
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string)
+        };
         Self {
             ip,
-            device: device_in(state, headers),
-            user_agent,
+            device_token: header(DEVICE_HEADER),
+            user_agent: header(axum::http::header::USER_AGENT.as_str()),
         }
     }
+
+    /// The device its token names for `customer`: none unless the token is valid,
+    /// was given to that account and is not too old
+    pub(crate) fn device(&self, state: &AppState, customer: Uuid) -> Option<Uuid> {
+        let token = self.device_token.as_deref()?;
+        sign_in_log::device_of(&device_key(state), token, customer, Utc::now())
+    }
+
+    /// Its device token for `customer` renewed from today (refreshes keep a device
+    /// known while the sessions go on); none unless the token it sent is valid
+    pub(crate) fn renewed_device_token(&self, state: &AppState, customer: Uuid) -> Option<String> {
+        let device = self.device(state, customer)?;
+        let key = device_key(state);
+        Some(sign_in_log::device_token(
+            &key,
+            device,
+            customer,
+            Utc::now(),
+        ))
+    }
+}
+
+/// The device a request's token names for `customer` (see [`Client::device`])
+fn device_in(state: &AppState, headers: &HeaderMap, customer: Uuid) -> Option<Uuid> {
+    let token = headers.get(DEVICE_HEADER)?.to_str().ok()?;
+    sign_in_log::device_of(&device_key(state), token, customer, Utc::now())
 }
 
 /// The key of device tokens (derived from the JWT secret)
@@ -64,22 +92,16 @@ fn device_key(state: &AppState) -> Vec<u8> {
     sign_in_log::device_key(secret.as_bytes())
 }
 
-/// The device of a request's valid device token
-fn device_in(state: &AppState, headers: &HeaderMap) -> Option<Uuid> {
-    let token = headers.get(DEVICE_HEADER)?.to_str().ok()?;
-    sign_in_log::device_of(&device_key(state), token)
-}
-
 fn mode(state: &AppState) -> SuspiciousLoginMode {
     state.auth_service.config().security.suspicious_login.mode
 }
 
-/// The attempt of `client` as the checks see it
-fn attempt_of(state: &AppState, client: &Client, recovery_code: bool) -> Attempt {
+/// The attempt of `client` on `customer`'s account as the checks see it
+fn attempt_of(state: &AppState, client: &Client, customer: Uuid, recovery_code: bool) -> Attempt {
     Attempt {
         at: Utc::now(),
         ip: client.ip,
-        device: client.device,
+        device: client.device(state, customer),
         place: state.places.place(client.ip),
         succeeded: false,
         recovery_code,
@@ -90,7 +112,7 @@ fn attempt_of(state: &AppState, client: &Client, recovery_code: bool) -> Attempt
 /// nothing (logged) rather than stopping the sign-in
 async fn assess(state: &AppState, customer_id: Uuid, attempt: &Attempt) -> Assessment {
     let rules = &state.auth_service.config().security.suspicious_login.rules;
-    match sign_in_log::history(state.db.pool(), customer_id).await {
+    match sign_in_log::history(state.db.pool(), customer_id, attempt).await {
         Ok(history) => Assessor::new(rules).assess(&history, attempt),
         Err(e) => {
             tracing::error!("Sign-in history of {} not read: {}", customer_id, e);
@@ -136,19 +158,22 @@ async fn record(
 }
 
 /// Record a sign-in that ended with tokens; returns the device token for the client
-/// to send at its next sign-in (a new device gets a new id)
+/// to send at the account's next sign-in (a new device gets a new id; a known one a
+/// new token, good for another [`sign_in_log::DEVICE_TOKEN_DAYS`] days)
 pub(crate) async fn succeeded(
     state: &AppState,
     customer: &Customer,
     client: &Client,
     methods: &[&str],
 ) -> String {
-    let device = client.device.unwrap_or_else(Uuid::new_v4);
-    let token = sign_in_log::device_token(&device_key(state), device);
+    let device = client
+        .device(state, customer.id)
+        .unwrap_or_else(Uuid::new_v4);
+    let token = sign_in_log::device_token(&device_key(state), device, customer.id, Utc::now());
     if mode(state) == SuspiciousLoginMode::Off {
         return token;
     }
-    let mut attempt = attempt_of(state, client, methods.contains(&"recovery"));
+    let mut attempt = attempt_of(state, client, customer.id, methods.contains(&"recovery"));
     let assessment = assess(state, customer.id, &attempt).await;
     // the device is new to this sign-in, and known from now on
     attempt.device = Some(device);
@@ -214,6 +239,11 @@ impl About {
     }
 }
 
+/// Whether the sign-in policy acts (`act` mode) rather than watching or sleeping
+pub(crate) fn acting(state: &AppState) -> bool {
+    mode(state) == SuspiciousLoginMode::Act
+}
+
 /// The assessment the sign-in policy acts on: the attempt's in `act` mode, None
 /// otherwise. `recovery_code`: a recovery code was its second step.
 pub(crate) async fn policy_assessment(
@@ -225,8 +255,68 @@ pub(crate) async fn policy_assessment(
     if mode(state) != SuspiciousLoginMode::Act {
         return None;
     }
-    let attempt = attempt_of(state, client, recovery_code);
+    let attempt = attempt_of(state, client, customer_id, recovery_code);
     Some(assess(state, customer_id, &attempt).await)
+}
+
+/// Score the refresh of session `session` like a sign-in. A high-risk one, in
+/// `act` mode, ends the session and is recorded as refused (method `refresh`):
+/// true then. Refreshes are not recorded otherwise (they are no sign-ins: their
+/// addresses don't become the account's known ones); `monitor` mode only logs, in
+/// the background.
+pub(crate) async fn refresh_refused(
+    state: &AppState,
+    customer: &Customer,
+    client: &Client,
+    session: Uuid,
+) -> bool {
+    match mode(state) {
+        SuspiciousLoginMode::Off => return false,
+        SuspiciousLoginMode::Monitor => {
+            let (state, client, id) = (state.clone(), client.clone(), customer.id);
+            tokio::spawn(async move {
+                let attempt = attempt_of(&state, &client, id, false);
+                let assessment = assess(&state, id, &attempt).await;
+                if assessment.level == Level::High {
+                    tracing::warn!(
+                        "High-risk refresh of {} let through: monitor mode (risk {})",
+                        id,
+                        assessment.score
+                    );
+                }
+            });
+            return false;
+        }
+        SuspiciousLoginMode::Act => {}
+    }
+    let attempt = attempt_of(state, client, customer.id, false);
+    let assessment = assess(state, customer.id, &attempt).await;
+    if assessment.level < Level::High {
+        return false;
+    }
+    let pool = state.db.pool();
+    let reason = RevokeReason::RiskyRefresh;
+    if let Err(e) = auth_session::revoke(pool, customer.id, session, reason).await {
+        tracing::error!("Risky refresh of {}: session not ended: {}", customer.id, e);
+    }
+    let outcome = Outcome::Refused;
+    let method = Some("refresh");
+    record(
+        state,
+        customer,
+        client,
+        &attempt,
+        &assessment,
+        method,
+        outcome,
+    )
+    .await;
+    tracing::warn!(
+        "Session of {} ended: high-risk refresh (risk {})",
+        customer.id,
+        assessment.score
+    );
+    true
 }
 
 /// Whether the store can e-mail a sign-in code
@@ -234,8 +324,9 @@ pub(crate) fn can_email(state: &AppState) -> bool {
     state.notification_service.is_some()
 }
 
-/// Refuse a staff sign-in for its risk: record it and alert the store's admins.
-/// `recovery_code`: a recovery code was its second step.
+/// Refuse a staff sign-in for its risk: record it, alert the store's admins and
+/// tell the owner (once in a while each). `recovery_code`: a recovery code was its
+/// second step.
 pub(crate) async fn refuse(
     state: &AppState,
     customer: &Customer,
@@ -243,7 +334,7 @@ pub(crate) async fn refuse(
     assessment: &Assessment,
     recovery_code: bool,
 ) {
-    let attempt = attempt_of(state, client, recovery_code);
+    let attempt = attempt_of(state, client, customer.id, recovery_code);
     let outcome = Outcome::Refused;
     record(state, customer, client, &attempt, assessment, None, outcome).await;
     tracing::warn!(
@@ -254,6 +345,55 @@ pub(crate) async fn refuse(
     // every refusal is recorded; the admins hear of it once in a while
     if security_notice::first_in_a_while(customer.id, "staff_sign_in_refused") {
         alert_admins(state, customer, client, &attempt, assessment);
+    }
+    tell_owner_blocked(state, customer, client);
+}
+
+/// Refuse a staff sign-in at the password step: the caller answers as for a wrong
+/// password, so whoever tried learns nothing of the password; the refusal is
+/// recorded, the admins alerted and the owner told to change the password, in the
+/// background
+pub(crate) fn refuse_silently(
+    state: &AppState,
+    customer: &Customer,
+    client: &Client,
+    assessment: &Assessment,
+) {
+    let (state, customer) = (state.clone(), customer.clone());
+    let (client, assessment) = (client.clone(), assessment.clone());
+    tokio::spawn(async move {
+        refuse(&state, &customer, &client, &assessment, false).await;
+    });
+}
+
+/// E-mail staff members that a sign-in with their password was refused, once in
+/// a while: if it wasn't them, the password is known and must change
+fn tell_owner_blocked(state: &AppState, customer: &Customer, client: &Client) {
+    if state.notification_service.is_none()
+        || !security_notice::first_in_a_while(customer.id, "sign_in_blocked")
+    {
+        return;
+    }
+    let place = state.places.place(client.ip);
+    let about = About::new(state, customer, client, place.as_ref());
+    let now = Utc::now();
+    let day = i18n::date(&about.locale, now.date_naive());
+    let when = format!("{day} {} UTC", now.format("%H:%M"));
+    let base = state.storefront_url.trim_end_matches('/');
+    let built = EmailNotificationFactory::sign_in_blocked(
+        &customer.email,
+        &about.name,
+        &when,
+        &about.place,
+        &client.ip.to_string(),
+        &about.device,
+        &format!("{base}/account/security"),
+        &state.branding,
+        &about.locale,
+    );
+    match built {
+        Ok(notification) => spawn_send(state, notification, "blocked sign-in notice"),
+        Err(e) => tracing::warn!("Blocked sign-in notice not built: {}", e),
     }
 }
 
@@ -301,14 +441,53 @@ fn code_hash(salt: &str, code: &str) -> String {
     hex::encode(Sha256::digest(format!("{salt}:{code}").as_bytes()))
 }
 
+/// How the e-mailed code step started
+pub(crate) enum CodeStep {
+    /// The code is on its way; the challenge to answer with it
+    Sent(Uuid),
+    /// The account had its codes for the hour: seconds until the next may be sent
+    Limited(i64),
+}
+
 /// Start the e-mailed code step of a high-risk sign-in: a challenge holding the
-/// code's salted hash, and the code e-mailed to the account. Returns the challenge.
+/// code's salted hash, and the code e-mailed to the account; at most
+/// [`sign_in_log::CODES_PER_HOUR`] codes an hour per account, whoever asks.
 pub(crate) async fn start_email_code(
     state: &AppState,
     customer: &Customer,
     client: &Client,
     remember_me: bool,
-) -> Result<Uuid, Error> {
+) -> Result<CodeStep, Error> {
+    let pool = state.db.pool();
+    let slot = match sign_in_log::reserve_code(pool, customer.id, client.ip).await? {
+        CodeSlot::Reserved(slot) => slot,
+        CodeSlot::Full(wait) => {
+            tracing::warn!("Sign-in code of {} not sent: hourly limit", customer.id);
+            return Ok(CodeStep::Limited(wait));
+        }
+    };
+    match code_challenge(pool, customer.id, remember_me).await {
+        Ok((id, code)) => {
+            send_code(state, customer, client, &code);
+            Ok(CodeStep::Sent(id))
+        }
+        Err(e) => {
+            // no code went out: it does not count toward the limit
+            if let Err(release) = sign_in_log::release_code(pool, slot).await {
+                tracing::warn!("Sign-in code slot of {} kept: {}", customer.id, release);
+            }
+            Err(e)
+        }
+    }
+}
+
+/// A new e-mailed code challenge of `customer_id`, replacing the earlier ones: its
+/// id and the code
+async fn code_challenge(
+    pool: &sqlx::PgPool,
+    customer_id: Uuid,
+    remember_me: bool,
+) -> Result<(Uuid, String), Error> {
     let (code, salt) = {
         use rand::Rng;
         let mut rng = rand::thread_rng();
@@ -321,12 +500,10 @@ pub(crate) async fn start_email_code(
         "code_hash": code_hash(&salt, &code),
     });
     let kind = ChallengeKind::EmailCode;
-    let pool = state.db.pool();
     // a new code replaces the account's earlier ones: one live code at a time
-    challenge::drop_all(pool, customer.id, kind).await?;
-    let id = challenge::create(pool, kind, Some(customer.id), data).await?;
-    send_code(state, customer, client, &code);
-    Ok(id)
+    challenge::drop_all(pool, customer_id, kind).await?;
+    let id = challenge::create(pool, kind, Some(customer_id), data).await?;
+    Ok((id, code))
 }
 
 /// Whether `code` is the one of an e-mailed code challenge (its `data`), compared
@@ -346,7 +523,7 @@ pub(crate) fn code_matches(data: &Value, code: &str) -> bool {
     }
 }
 
-/// E-mail the sign-in code to the account
+/// E-mail the sign-in code to the account (nothing without an e-mail service)
 fn send_code(state: &AppState, customer: &Customer, client: &Client, code: &str) {
     if state.notification_service.is_none() {
         tracing::warn!(
@@ -411,7 +588,9 @@ async fn tell_owner(
         &about.place,
         &client.ip.to_string(),
         &about.device,
-        &format!("{base}/account/not-me?token={token}"),
+        // after `#`: browsers never send it to a server, so it stays out of access
+        // logs and Referer headers
+        &format!("{base}/account/not-me#token={token}"),
         &format!("{base}/account/security"),
         &state.branding,
         &about.locale,
@@ -422,18 +601,27 @@ async fn tell_owner(
     }
 }
 
-/// Record a failed attempt on a known account, scored like a sign-in: the failures
-/// count against the next sign-in, and attacks show in the lists. Done in the
-/// background, so a known account's wrong password answers as fast as an unknown
-/// e-mail's.
-pub(crate) fn failed(state: &AppState, customer: &Customer, client: &Client, outcome: Outcome) {
+/// Record a failed attempt on a known account, scored like a sign-in (`assessed`:
+/// already, while the password was checked): the failures count against the next
+/// sign-in, and attacks show in the lists. Done in the background, so a known
+/// account's wrong password answers as fast as an unknown e-mail's.
+pub(crate) fn failed(
+    state: &AppState,
+    customer: &Customer,
+    client: &Client,
+    outcome: Outcome,
+    assessed: Option<Assessment>,
+) {
     if mode(state) == SuspiciousLoginMode::Off {
         return;
     }
     let (state, customer, client) = (state.clone(), customer.clone(), client.clone());
     tokio::spawn(async move {
-        let attempt = attempt_of(&state, &client, false);
-        let assessment = assess(&state, customer.id, &attempt).await;
+        let attempt = attempt_of(&state, &client, customer.id, false);
+        let assessment = match assessed {
+            Some(assessment) => assessment,
+            None => assess(&state, customer.id, &attempt).await,
+        };
         record(
             &state,
             &customer,
@@ -456,7 +644,7 @@ async fn mine(
     headers: HeaderMap,
 ) -> Result<Json<Value>, Error> {
     let list = sign_in_log::recent(state.db.pool(), auth.customer_id, 30).await?;
-    let device = device_in(&state, &headers);
+    let device = device_in(&state, &headers, auth.customer_id);
     let sign_ins: Vec<Value> = list
         .into_iter()
         .map(|s| {
@@ -480,7 +668,7 @@ pub struct DisownRequest {
 
 /// `POST /auth/sign-in/disown`: the owner says a risky sign-in was not theirs.
 /// Every session and second factor of the account ends and its password must be
-/// reset (the link works once, for 14 days).
+/// reset (the link works once, for 7 days).
 async fn disown(
     State(state): State<AppState>,
     client_ip: Option<Extension<ClientIp>>,
@@ -514,7 +702,9 @@ pub fn router() -> Router<AppState> {
 }
 
 /// `POST /customers/me/security/sign-out-others`: end every other session of the
-/// account (the one asking goes on); `{"ended": n}`
+/// account (the one asking goes on); `{"ended": n}`. Needs a recent proof of
+/// identity (403 `reauth_required`): whoever took over a session can't lock the
+/// owner's devices out with it.
 async fn sign_out_others(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -524,6 +714,9 @@ async fn sign_out_others(
         Ok(claims) => claims,
         Err(refused) => return refused,
     };
+    if let Err(refused) = crate::routes::two_factor::fresh(&claims) {
+        return refused;
+    }
     let Some(session) = claims.sid else {
         return Error::unauthorized("Sign in again").into_response();
     };
@@ -544,9 +737,12 @@ pub struct HighRiskQuery {
 }
 
 /// `GET /admin/staff/:id/sign-ins`: an account's e-mail address and latest 100
-/// attempts, with their risk and reasons (admins)
+/// attempts, with their risk and reasons (admins; each look is logged, event
+/// `sign_ins_viewed`)
 async fn of_account(
     State(state): State<AppState>,
+    Extension(auth): Extension<JwtAuth>,
+    client_ip: Option<Extension<ClientIp>>,
     axum::extract::Path(id): axum::extract::Path<Uuid>,
 ) -> Result<Json<Value>, Error> {
     let pool = state.db.pool();
@@ -556,17 +752,36 @@ async fn of_account(
         .await?
         .ok_or_else(|| Error::not_found("No such account"))?;
     let list = sign_in_log::recent(pool, id, 100).await?;
+    let event = Event {
+        customer_id: id,
+        actor_id: Some(auth.customer_id),
+        kind: events::SIGN_INS_VIEWED,
+        ip: client_ip.map(|ext| ext.0.ip()),
+        detail: json!({}),
+    };
+    events::record_quietly(pool, event).await;
     Ok(Json(json!({ "email": email, "sign_ins": list })))
 }
 
 /// `GET /admin/security/sign-ins`: the store's high-risk attempts, newest first
-/// (admins)
+/// (admins; each look is logged, event `risky_sign_ins_viewed`)
 async fn high_risk(
     State(state): State<AppState>,
+    Extension(auth): Extension<JwtAuth>,
+    client_ip: Option<Extension<ClientIp>>,
     axum::extract::Query(query): axum::extract::Query<HighRiskQuery>,
 ) -> Result<Json<Value>, Error> {
+    let pool = state.db.pool();
     let limit = query.limit.unwrap_or(50).clamp(1, 200);
-    let list = sign_in_log::high_risk(state.db.pool(), limit, query.before).await?;
+    let list = sign_in_log::high_risk(pool, limit, query.before).await?;
+    let event = Event {
+        customer_id: auth.customer_id,
+        actor_id: Some(auth.customer_id),
+        kind: events::RISKY_SIGN_INS_VIEWED,
+        ip: client_ip.map(|ext| ext.0.ip()),
+        detail: json!({ "limit": limit, "before": query.before }),
+    };
+    events::record_quietly(pool, event).await;
     Ok(Json(json!({ "sign_ins": list })))
 }
 

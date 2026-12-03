@@ -425,6 +425,30 @@ War es nicht diese Person, kennt jemand ihr Passwort: Setzen Sie es zurück und 
 {{ company_name }}
 '''
 
+[sign_in_blocked]
+subject = "Eine Anmeldung bei Ihrem Konto wurde blockiert"
+heading = "Eine Anmeldung bei Ihrem Konto wurde blockiert"
+intro = "Hallo {{ customer_name }}, jemand hat sich mit Ihrem Passwort bei Ihrem Mitarbeiterkonto bei {{ company_name }} angemeldet, von einem Ort oder Gerät, das zu riskant wirkte. Die Anmeldung wurde blockiert."
+when = "Wann"
+where = "Wo"
+device = "Browser oder App"
+if_you = "Wenn Sie das waren (auf Reisen, ein neues Telefon), melden Sie sich von einem gewohnten Ort aus erneut an oder wenden Sie sich an einen Administrator."
+not_you = "Wenn Sie das nicht waren, kennt jemand Ihr Passwort: Ändern Sie es jetzt."
+button = "Mein Passwort ändern"
+text = '''
+Hallo {{ customer_name }}, jemand hat sich mit Ihrem Passwort bei Ihrem Mitarbeiterkonto bei {{ company_name }} angemeldet, von einem Ort oder Gerät, das zu riskant wirkte. Die Anmeldung wurde blockiert.
+
+Wann: {{ when }}
+Wo: {{ place }} ({{ ip }})
+Browser oder App: {{ device }}
+
+Wenn Sie das waren (auf Reisen, ein neues Telefon), melden Sie sich von einem gewohnten Ort aus erneut an oder wenden Sie sich an einen Administrator.
+
+Wenn Sie das nicht waren, kennt jemand Ihr Passwort: Ändern Sie es jetzt. {{ security_url }}
+
+{{ company_name }}
+'''
+
 [stock_alert]
 subject = "Wieder vorrätig: {{ product_name }}"
 heading = "Wieder vorrätig"
