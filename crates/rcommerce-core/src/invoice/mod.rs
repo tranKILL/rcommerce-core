@@ -412,6 +412,7 @@ impl PdfLogo {
                 scale_x: None,
                 scale_y: None,
                 dpi: Some(dpi),
+                no_auto_scale: false,
             },
         });
         height

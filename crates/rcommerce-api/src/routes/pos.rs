@@ -227,13 +227,13 @@ pub fn admin_router() -> Router<AppState> {
     Router::new()
         .route("/admin/pos/sessions", get(list_sessions).post(open_session))
         .route("/admin/pos/sessions/current", get(current_session))
-        .route("/admin/pos/sessions/:id", get(session_report))
-        .route("/admin/pos/sessions/:id/cash", post(cash))
-        .route("/admin/pos/sessions/:id/close", post(close_session))
+        .route("/admin/pos/sessions/{id}", get(session_report))
+        .route("/admin/pos/sessions/{id}/cash", post(cash))
+        .route("/admin/pos/sessions/{id}/close", post(close_session))
         .route("/admin/pos/lookup", get(lookup_code))
         .route("/admin/pos/terminal", post(start_terminal))
-        .route("/admin/pos/terminal/:id", get(terminal_status))
-        .route("/admin/pos/terminal/:id/cancel", post(cancel_terminal))
+        .route("/admin/pos/terminal/{id}", get(terminal_status))
+        .route("/admin/pos/terminal/{id}/cancel", post(cancel_terminal))
 }
 
 #[cfg(test)]

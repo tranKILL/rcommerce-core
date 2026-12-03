@@ -1206,7 +1206,7 @@ pub fn router() -> Router<AppState> {
             post(passkey_add_verify),
         )
         .route(
-            "/customers/me/security/passkeys/:id",
+            "/customers/me/security/passkeys/{id}",
             patch(passkey_rename).delete(passkey_remove),
         )
         .route(
@@ -1218,5 +1218,5 @@ pub fn router() -> Router<AppState> {
 
 /// Admin only: reset an account's second factors
 pub fn admin_router() -> Router<AppState> {
-    Router::new().route("/admin/staff/:id/mfa/reset", post(admin_reset))
+    Router::new().route("/admin/staff/{id}/mfa/reset", post(admin_reset))
 }

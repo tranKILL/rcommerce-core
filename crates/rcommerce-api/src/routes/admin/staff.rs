@@ -117,13 +117,13 @@ pub fn router() -> Router<AppState> {
     Router::new()
         .route("/admin/staff/roles", get(list_roles).post(create_role))
         .route(
-            "/admin/staff/roles/:id",
+            "/admin/staff/roles/{id}",
             put(update_role).delete(delete_role),
         )
         .route("/admin/staff/widgets", get(list_widgets))
         .route("/admin/staff/members", get(list_members))
         .route(
-            "/admin/staff/members/:customer_id/roles",
+            "/admin/staff/members/{customer_id}/roles",
             put(set_member_roles),
         )
 }

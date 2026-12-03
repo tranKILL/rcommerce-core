@@ -193,9 +193,8 @@ pub async fn get_order(
     Extension(auth): Extension<JwtAuth>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<OrderResponse>, (StatusCode, Json<serde_json::Value>)> {
-    let order = match sqlx::query_as::<_, rcommerce_core::models::Order>(&format!(
-        "SELECT {} FROM orders WHERE id = $1",
-        ORDER_COLUMNS
+    let order = match sqlx::query_as::<_, rcommerce_core::models::Order>(sqlx::AssertSqlSafe(
+        format!("SELECT {} FROM orders WHERE id = $1", ORDER_COLUMNS),
     ))
     .bind(id)
     .fetch_optional(state.db.pool())
@@ -594,19 +593,21 @@ pub async fn create_order(
         "#,
         ORDER_COLUMNS
     );
-    let order = match sqlx::query_as::<_, rcommerce_core::models::Order>(&create_order_query)
-        .bind(order_id)
-        .bind(&order_number)
-        .bind(customer_id)
-        .bind(&request.customer_email)
-        .bind(currency)
-        .bind(subtotal)
-        .bind(tax_total)
-        .bind(shipping_total)
-        .bind(total)
-        .bind(request.notes)
-        .fetch_one(state.db.pool())
-        .await
+    let order = match sqlx::query_as::<_, rcommerce_core::models::Order>(sqlx::AssertSqlSafe(
+        create_order_query,
+    ))
+    .bind(order_id)
+    .bind(&order_number)
+    .bind(customer_id)
+    .bind(&request.customer_email)
+    .bind(currency)
+    .bind(subtotal)
+    .bind(tax_total)
+    .bind(shipping_total)
+    .bind(total)
+    .bind(request.notes)
+    .fetch_one(state.db.pool())
+    .await
     {
         Ok(o) => o,
         Err(e) => {
@@ -980,10 +981,10 @@ async fn persist_manual_fulfillment(
     tracking_url: &str,
 ) -> Result<(), Error> {
     let mut tx = state.db.pool().begin().await?;
-    let order = sqlx::query_as::<_, rcommerce_core::models::Order>(&format!(
+    let order = sqlx::query_as::<_, rcommerce_core::models::Order>(sqlx::AssertSqlSafe(format!(
         "SELECT {} FROM orders WHERE id = $1 FOR UPDATE",
         ORDER_COLUMNS
-    ))
+    )))
     .bind(order_id)
     .fetch_optional(&mut *tx)
     .await?
@@ -1182,10 +1183,10 @@ pub(crate) async fn fetch_order(
     state: &AppState,
     id: Uuid,
 ) -> Result<rcommerce_core::models::Order, Error> {
-    sqlx::query_as::<_, rcommerce_core::models::Order>(&format!(
+    sqlx::query_as::<_, rcommerce_core::models::Order>(sqlx::AssertSqlSafe(format!(
         "SELECT {} FROM orders WHERE id = $1",
         ORDER_COLUMNS
-    ))
+    )))
     .bind(id)
     .fetch_optional(state.db.pool())
     .await?
@@ -1350,30 +1351,30 @@ pub fn router() -> Router<AppState> {
             "/orders",
             get(super::order_list::list_orders).post(create_order),
         )
-        .route("/orders/:id", get(get_order))
-        .route("/orders/:id/invoice", get(get_invoice))
+        .route("/orders/{id}", get(get_order))
+        .route("/orders/{id}/invoice", get(get_invoice))
         .route(
-            "/orders/:id/events",
+            "/orders/{id}/events",
             get(super::order_history::order_events),
         )
-        .route("/orders/:id/cancel", post(cancel_order))
-        .route("/orders/:id/refund", post(refund_order))
-        .route("/orders/:id/fulfillments", post(create_fulfillment))
-        .route("/orders/:id/status", put(update_order_status))
+        .route("/orders/{id}/cancel", post(cancel_order))
+        .route("/orders/{id}/refund", post(refund_order))
+        .route("/orders/{id}/fulfillments", post(create_fulfillment))
+        .route("/orders/{id}/status", put(update_order_status))
         .route(
-            "/orders/:id/pickup/ready",
+            "/orders/{id}/pickup/ready",
             post(super::order_pickup::mark_ready),
         )
         .route(
-            "/orders/:id/pickup/collected",
+            "/orders/{id}/pickup/collected",
             post(super::order_pickup::mark_collected),
         )
         .route(
-            "/orders/:id/delivery/dispatched",
+            "/orders/{id}/delivery/dispatched",
             post(super::order_delivery::mark_dispatched),
         )
         .route(
-            "/orders/:id/delivery/delivered",
+            "/orders/{id}/delivery/delivered",
             post(super::order_delivery::mark_delivered),
         )
 }

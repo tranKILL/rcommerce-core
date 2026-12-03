@@ -574,10 +574,10 @@ async fn code_challenge(
     remember_me: bool,
 ) -> Result<(Uuid, String), Error> {
     let (code, salt) = {
-        use rand::Rng;
-        let mut rng = rand::thread_rng();
-        let code = format!("{:06}", rng.gen_range(0..1_000_000u32));
-        (code, hex::encode(rng.gen::<[u8; 16]>()))
+        use rand::RngExt;
+        let mut rng = rand::rng();
+        let code = format!("{:06}", rng.random_range(0..1_000_000u32));
+        (code, hex::encode(rng.random::<[u8; 16]>()))
     };
     let data = json!({
         "remember_me": remember_me,
@@ -873,7 +873,7 @@ async fn high_risk(
 /// Admin routes (outside the staff areas, so admins only)
 pub fn admin_router() -> Router<AppState> {
     Router::new()
-        .route("/admin/staff/:id/sign-ins", get(of_account))
+        .route("/admin/staff/{id}/sign-ins", get(of_account))
         .route("/admin/security/sign-ins", get(high_risk))
 }
 

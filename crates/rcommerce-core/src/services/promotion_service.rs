@@ -439,7 +439,7 @@ pub async fn live_promotions(conn: &mut PgConnection, buyer: &Buyer) -> Result<V
         used = same.replace("{email}", "email"),
         ordered = same.replace("{email}", "customer_email"),
     );
-    Ok(sqlx::query_as::<_, Promotion>(&sql)
+    Ok(sqlx::query_as::<_, Promotion>(sqlx::AssertSqlSafe(sql))
         .bind(audiences)
         .bind(buyer.customer_id)
         .bind(&buyer.email)
@@ -962,21 +962,23 @@ impl PromotionService {
             state_filter(query.state.as_deref())?
         );
         let order = order_by(query.sort.as_deref(), PROMOTION_SORTS, "-created", "id")?;
-        let rows = sqlx::query_as::<_, PromotionWithUses>(&format!(
+        let rows = sqlx::query_as::<_, PromotionWithUses>(sqlx::AssertSqlSafe(format!(
             "SELECT p.*, (SELECT COUNT(*) FROM promotion_uses u WHERE u.promotion_id = p.id) AS uses \
              FROM promotions p {filter} ORDER BY {order} LIMIT $3 OFFSET $4"
-        ))
+        )))
         .bind(&q)
         .bind(&query.kind)
         .bind(per_page)
         .bind((page - 1) * per_page)
         .fetch_all(&self.pool)
         .await?;
-        let total = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM promotions p {filter}"))
-            .bind(&q)
-            .bind(&query.kind)
-            .fetch_one(&self.pool)
-            .await?;
+        let total = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM promotions p {filter}"
+        )))
+        .bind(&q)
+        .bind(&query.kind)
+        .fetch_one(&self.pool)
+        .await?;
         Ok((rows, total))
     }
 

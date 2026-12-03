@@ -410,20 +410,22 @@ impl CompanyService {
         let filter = "WHERE ($1::text IS NULL OR name ILIKE $1 OR vat_number ILIKE $1) \
                       AND ($2::text IS NULL OR status = $2)";
         let order = order_by(query.sort.as_deref(), COMPANY_SORTS, "-since", "id")?;
-        let companies = sqlx::query_as::<_, Company>(&format!(
+        let companies = sqlx::query_as::<_, Company>(sqlx::AssertSqlSafe(format!(
             "SELECT * FROM companies {filter} ORDER BY {order} LIMIT $3 OFFSET $4"
-        ))
+        )))
         .bind(&q)
         .bind(&query.status)
         .bind(per_page)
         .bind((page - 1) * per_page)
         .fetch_all(&self.pool)
         .await?;
-        let total: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM companies {filter}"))
-            .bind(&q)
-            .bind(&query.status)
-            .fetch_one(&self.pool)
-            .await?;
+        let total: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM companies {filter}"
+        )))
+        .bind(&q)
+        .bind(&query.status)
+        .fetch_one(&self.pool)
+        .await?;
         Ok((companies, total))
     }
 

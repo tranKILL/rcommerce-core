@@ -76,7 +76,7 @@ pub struct StaffProduct {
     pub updated_at: DateTime<Utc>,
 }
 
-fn product_filters(qb: &mut QueryBuilder<'_, Postgres>, query: &StaffProductQuery) {
+fn product_filters(qb: &mut QueryBuilder<Postgres>, query: &StaffProductQuery) {
     qb.push(" WHERE TRUE");
     if let Some(active) = query.active {
         qb.push(" AND p.is_active = ").push_bind(active);
@@ -177,7 +177,7 @@ pub struct StaffCustomer {
     pub confirmed_at: Option<DateTime<Utc>>,
 }
 
-fn customer_filters(qb: &mut QueryBuilder<'_, Postgres>, query: &CustomerQuery) {
+fn customer_filters(qb: &mut QueryBuilder<Postgres>, query: &CustomerQuery) {
     qb.push(" WHERE TRUE");
     if let Some(q) = query.q.as_deref().map(str::trim).filter(|q| !q.is_empty()) {
         let pattern = contains_pattern(q);

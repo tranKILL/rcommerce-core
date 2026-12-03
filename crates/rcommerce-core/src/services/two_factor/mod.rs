@@ -151,7 +151,7 @@ pub async fn reset(pool: &PgPool, customer_id: Uuid) -> Result<bool> {
     let mut removed = 0;
     for table in ["customer_totp", "customer_passkeys", "mfa_recovery_codes"] {
         let sql = format!("DELETE FROM {table} WHERE customer_id = $1");
-        removed += sqlx::query(&sql)
+        removed += sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(customer_id)
             .execute(&mut *tx)
             .await?

@@ -599,9 +599,9 @@ impl InvoiceService {
         let filter = "WHERE ($1::text IS NULL OR number ILIKE $1 OR order_number ILIKE $1 OR buyer->>'name' ILIKE $1) \
                       AND ($2::text IS NULL OR peppol_status = $2) AND ($3::uuid IS NULL OR company_id = $3)";
         let order = order_by(query.sort.as_deref(), INVOICE_SORTS, "-date", "number DESC")?;
-        let invoices = sqlx::query_as::<_, Invoice>(&format!(
+        let invoices = sqlx::query_as::<_, Invoice>(sqlx::AssertSqlSafe(format!(
             "SELECT * FROM invoices {filter} ORDER BY {order} LIMIT $4 OFFSET $5"
-        ))
+        )))
         .bind(&q)
         .bind(&query.peppol_status)
         .bind(query.company_id)
@@ -609,12 +609,14 @@ impl InvoiceService {
         .bind((page - 1) * per_page)
         .fetch_all(&self.pool)
         .await?;
-        let total: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM invoices {filter}"))
-            .bind(&q)
-            .bind(&query.peppol_status)
-            .bind(query.company_id)
-            .fetch_one(&self.pool)
-            .await?;
+        let total: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM invoices {filter}"
+        )))
+        .bind(&q)
+        .bind(&query.peppol_status)
+        .bind(query.company_id)
+        .fetch_one(&self.pool)
+        .await?;
         Ok((invoices, total))
     }
 

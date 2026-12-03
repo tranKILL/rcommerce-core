@@ -809,9 +809,9 @@ impl PriceListService {
             _ => None,
         };
         if let (Some(table), Some(target)) = (table, rule.target_id) {
-            let exists: bool = sqlx::query_scalar(&format!(
+            let exists: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
                 "SELECT EXISTS (SELECT 1 FROM {table} WHERE id = $1)"
-            ))
+            )))
             .bind(target)
             .fetch_one(&self.pool)
             .await?;

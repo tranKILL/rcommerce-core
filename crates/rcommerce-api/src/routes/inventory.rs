@@ -113,7 +113,7 @@ async fn list_movements(
 pub fn admin_router() -> Router<AppState> {
     Router::new()
         .route("/admin/inventory/levels", get(list_levels))
-        .route("/admin/inventory/levels/:id", patch(set_reorder))
+        .route("/admin/inventory/levels/{id}", patch(set_reorder))
         .route("/admin/inventory/adjustments", post(adjust))
         .route("/admin/inventory/receipts", post(receive))
         .route("/admin/inventory/movements", get(list_movements))

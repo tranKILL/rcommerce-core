@@ -219,16 +219,14 @@ async fn main() -> Result<()> {
 
     // Initialize Tera template engine
     let template_glob = format!("{}/**/*.html", config.template_dir.display());
-    let tera = match Tera::new(&template_glob) {
-        Ok(t) => {
-            info!("Loaded {} templates", t.get_template_names().count());
-            t
-        }
+    let mut tera = Tera::new();
+    match tera.load_from_glob(&template_glob) {
+        Ok(()) => info!("Loaded {} templates", tera.get_template_names().count()),
         Err(e) => {
             warn!("Failed to load templates: {}. Using default.", e);
-            Tera::default()
+            tera = Tera::new();
         }
-    };
+    }
 
     // Initialize cache
     let cache_backend: Arc<dyn CacheBackend> = match &config.redis_url {
@@ -272,12 +270,12 @@ fn create_router(state: AppState) -> Router {
     Router::new()
         .route("/health", get(health_check))
         .route("/", get(home_page))
-        .route("/products/:id", get(product_page))
-        .route("/categories/:slug", get(category_page))
-        .route("/pages/:slug", get(cms_page))
+        .route("/products/{id}", get(product_page))
+        .route("/categories/{slug}", get(category_page))
+        .route("/pages/{slug}", get(cms_page))
         .route("/cart", get(cart_page))
-        .route("/api/*path", any(api_proxy))
-        .route("/static/*path", get(static_files))
+        .route("/api/{*path}", any(api_proxy))
+        .route("/static/{*path}", get(static_files))
         .with_state(state)
         .layer(axum::middleware::from_fn(security_headers))
 }

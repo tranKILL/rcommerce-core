@@ -257,9 +257,9 @@ impl CatalogueSync {
 /// The catalogue's slug, unless one of the store's own rows already uses it:
 /// then the slug with the start of the id appended
 async fn free_slug(tx: &mut Tx<'_>, table: &'static str, id: Uuid, slug: &str) -> Result<String> {
-    let taken: bool = sqlx::query_scalar(&format!(
+    let taken: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT EXISTS (SELECT 1 FROM {table} WHERE slug = $1 AND id <> $2)"
-    ))
+    )))
     .bind(slug)
     .bind(id)
     .fetch_one(&mut **tx)

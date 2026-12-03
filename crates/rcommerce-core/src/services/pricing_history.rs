@@ -516,7 +516,7 @@ async fn product_promotions(conn: &mut PgConnection, t: &Targets) -> Result<Vec<
          WHERE {TARGETS} AND kind NOT IN ('spend_tiers', 'free_delivery') \
          ORDER BY COALESCE(starts_at, created_at) DESC LIMIT 200"
     );
-    Ok(sqlx::query_as(&sql)
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(t.product)
         .bind(&t.variants)
         .bind(&t.categories)
@@ -558,7 +558,7 @@ async fn product_rules(
         None => Default::default(),
     };
     let company = context.company_id.or(q.customer.map(|_| Uuid::nil()));
-    Ok(sqlx::query_as(&sql)
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(t.product)
         .bind(&t.variants)
         .bind(&t.categories)

@@ -131,7 +131,7 @@ pub async fn create(pool: &PgPool, customer_id: Uuid, new: &NewAlert) -> Result<
     .await?;
     tx.commit().await?;
     let query = format!("{SELECT_ALERT} WHERE a.id = $1");
-    Ok(sqlx::query_as::<_, StockAlert>(&query)
+    Ok(sqlx::query_as::<_, StockAlert>(sqlx::AssertSqlSafe(query))
         .bind(id)
         .fetch_one(pool)
         .await?)
@@ -163,11 +163,11 @@ async fn counted(
 /// Whether the branch asked for (or, without one, any public branch) holds the
 /// quantity now
 async fn in_stock_now(pool: &PgPool, new: &NewAlert) -> Result<bool> {
-    Ok(sqlx::query_scalar(&format!(
+    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT EXISTS (SELECT 1 FROM inventory_locations l \
          WHERE l.is_public AND l.is_active AND ($2::uuid IS NULL OR l.id = $2) \
            AND {SALEABLE} >= $4)"
-    ))
+    )))
     .bind(new.product_id)
     .bind(new.location_id)
     .bind(new.variant_id)
@@ -244,7 +244,7 @@ pub async fn list(pool: &PgPool, customer_id: Uuid) -> Result<Vec<StockAlert>> {
            AND (a.notified_at IS NULL OR a.notified_at > NOW() - INTERVAL '30 days') \
          ORDER BY a.notified_at IS NOT NULL, a.created_at DESC"
     );
-    Ok(sqlx::query_as::<_, StockAlert>(&query)
+    Ok(sqlx::query_as::<_, StockAlert>(sqlx::AssertSqlSafe(query))
         .bind(customer_id)
         .fetch_all(pool)
         .await?)

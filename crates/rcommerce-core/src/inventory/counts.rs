@@ -163,26 +163,29 @@ impl Counts {
 
     /// One count with its lines
     pub async fn get(&self, id: Uuid) -> Result<Option<Count>> {
-        let head: Option<Count> = sqlx::query_as(&format!("{HEAD} WHERE c.id = $1"))
-            .bind(id)
-            .fetch_optional(&self.pool)
-            .await?;
+        let head: Option<Count> =
+            sqlx::query_as(sqlx::AssertSqlSafe(format!("{HEAD} WHERE c.id = $1")))
+                .bind(id)
+                .fetch_optional(&self.pool)
+                .await?;
         let Some(mut count) = head else {
             return Ok(None);
         };
-        count.lines = sqlx::query_as(&format!("{LINES} ORDER BY p.title, cl.id"))
-            .bind(id)
-            .fetch_all(&self.pool)
-            .await?;
+        count.lines = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "{LINES} ORDER BY p.title, cl.id"
+        )))
+        .bind(id)
+        .fetch_all(&self.pool)
+        .await?;
         Ok(Some(count))
     }
 
     /// Counts, newest first (without their lines)
     pub async fn list(&self, filter: &CountFilter) -> Result<Vec<Count>> {
-        Ok(sqlx::query_as(&format!(
+        Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "{HEAD} WHERE ($1::uuid IS NULL OR c.location_id = $1) \
              AND ($2::text IS NULL OR c.status = $2) ORDER BY c.created_at DESC LIMIT 100"
-        ))
+        )))
         .bind(filter.location_id)
         .bind(filter.status.as_deref())
         .fetch_all(&self.pool)
@@ -229,11 +232,12 @@ impl Counts {
         let line = line
             .ok_or_else(|| Error::not_found(format!("Product {} not found", input.product_id)))?;
         tx.commit().await?;
-        let found: CountLine = sqlx::query_as(&format!("{LINES} AND cl.id = $2"))
-            .bind(id)
-            .bind(line)
-            .fetch_one(&self.pool)
-            .await?;
+        let found: CountLine =
+            sqlx::query_as(sqlx::AssertSqlSafe(format!("{LINES} AND cl.id = $2")))
+                .bind(id)
+                .bind(line)
+                .fetch_one(&self.pool)
+                .await?;
         Ok(found)
     }
 
@@ -257,10 +261,12 @@ impl Counts {
             }),
         )
         .await?;
-        let lines: Vec<CountLine> = sqlx::query_as(&format!("{LINES} ORDER BY p.title, cl.id"))
-            .bind(id)
-            .fetch_all(&mut *tx)
-            .await?;
+        let lines: Vec<CountLine> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "{LINES} ORDER BY p.title, cl.id"
+        )))
+        .bind(id)
+        .fetch_all(&mut *tx)
+        .await?;
         refuse_below_reserved(&lines)?;
         let note = MovementNote {
             reason: Some("count".to_string()),

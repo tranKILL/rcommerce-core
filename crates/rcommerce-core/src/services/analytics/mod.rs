@@ -126,7 +126,9 @@ impl AnalyticsService {
         self.filtered(sql, filter).bind(self.timezone.name())
     }
 
-    /// A query whose `$1` and `$2` are the filter's branch and audience
+    /// A query whose `$1` and `$2` are the filter's branch and audience. `sql`
+    /// is built from this module's constants and placeholder numbers only, never
+    /// from request text.
     fn filtered<'q, O>(
         &self,
         sql: &'q str,
@@ -135,7 +137,7 @@ impl AnalyticsService {
     where
         O: for<'r> FromRow<'r, PgRow>,
     {
-        sqlx::query_as(sql)
+        sqlx::query_as(sqlx::AssertSqlSafe(sql))
             .bind(filter.location_id.map(|l| l.to_string()))
             .bind(filter.audience.as_str())
     }

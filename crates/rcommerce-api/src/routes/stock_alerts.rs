@@ -52,7 +52,7 @@ async fn cancel(
 pub fn protected_router() -> Router<AppState> {
     Router::new()
         .route("/customers/me/alerts", get(list).post(create))
-        .route("/customers/me/alerts/:id", delete(cancel))
+        .route("/customers/me/alerts/{id}", delete(cancel))
 }
 
 /// Longest wait for one e-mail

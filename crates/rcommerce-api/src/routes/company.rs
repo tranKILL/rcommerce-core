@@ -307,16 +307,19 @@ pub fn protected_router() -> Router<AppState> {
                 .layer(logo_body_limit()),
         )
         .route("/companies/me/members", post(add_member))
-        .route("/companies/me/members/:customer_id", delete(remove_member))
+        .route("/companies/me/members/{customer_id}", delete(remove_member))
 }
 
 /// Staff routes, guarded as customer data (`customers:read` / `customers:write`)
 pub fn admin_router() -> Router<AppState> {
     Router::new()
         .route("/admin/companies", get(list_companies))
-        .route("/admin/companies/:id", get(get_company).put(update_company))
         .route(
-            "/admin/companies/:id/logo",
+            "/admin/companies/{id}",
+            get(get_company).put(update_company),
+        )
+        .route(
+            "/admin/companies/{id}/logo",
             get(company_logo)
                 .put(set_company_logo)
                 .delete(remove_company_logo)

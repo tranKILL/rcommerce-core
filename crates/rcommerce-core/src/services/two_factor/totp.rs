@@ -6,7 +6,7 @@
 use aes_gcm::aead::Aead;
 use aes_gcm::{Aes256Gcm, Key, KeyInit, Nonce};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use rand::RngCore;
+use rand::Rng;
 use sqlx::PgPool;
 use totp_rs::{Algorithm, Builder, Totp};
 use uuid::Uuid;
@@ -48,7 +48,7 @@ impl SecretKey {
     /// nonce || ciphertext
     fn seal(&self, secret: &[u8]) -> Result<Vec<u8>> {
         let mut nonce = [0u8; NONCE_BYTES];
-        rand::thread_rng().fill_bytes(&mut nonce);
+        rand::rng().fill_bytes(&mut nonce);
         let sealed = self
             .0
             .encrypt(&Nonce::from(nonce), secret)
@@ -106,7 +106,7 @@ pub async fn begin(
     account: &str,
 ) -> Result<Enrolment> {
     let mut secret = vec![0u8; SECRET_BYTES];
-    rand::thread_rng().fill_bytes(&mut secret);
+    rand::rng().fill_bytes(&mut secret);
     let totp = generator(secret.clone(), issuer, account)?;
     let stored = sqlx::query(
         "INSERT INTO customer_totp (customer_id, secret_enc) VALUES ($1, $2) \

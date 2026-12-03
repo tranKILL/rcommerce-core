@@ -747,10 +747,10 @@ fn require_product_write(auth: &JwtAuth) -> Result<(), rcommerce_core::Error> {
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/products", get(list_products))
-        .route("/products/:id", get(get_product))
-        .route("/products/:id/pack-options", get(get_pack_options))
+        .route("/products/{id}", get(get_product))
+        .route("/products/{id}/pack-options", get(get_pack_options))
         .route("/categories", get(list_categories))
-        .route("/categories/:slug", get(get_category))
+        .route("/categories/{slug}", get(get_category))
 }
 
 /// List all active product categories (`?lang=` for translated names and slugs),
@@ -1009,14 +1009,17 @@ pub async fn delete_category_translation(
 pub fn admin_router() -> Router<AppState> {
     Router::new()
         .route("/products", post(create_product))
-        .route("/products/:id", put(update_product).delete(delete_product))
-        .route("/products/:id/translations", get(list_product_translations))
+        .route("/products/{id}", put(update_product).delete(delete_product))
         .route(
-            "/products/:id/translations/:locale",
+            "/products/{id}/translations",
+            get(list_product_translations),
+        )
+        .route(
+            "/products/{id}/translations/{locale}",
             put(put_product_translation).delete(delete_product_translation),
         )
         .route(
-            "/categories/:id/translations/:locale",
+            "/categories/{id}/translations/{locale}",
             put(put_category_translation).delete(delete_category_translation),
         )
 }

@@ -127,10 +127,10 @@ async fn save_block(
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/content", get(public_blocks))
-        .route("/content/:key", get(public_block))
+        .route("/content/{key}", get(public_block))
 }
 
 /// Staff editing (`/admin/content` is a settings area)
 pub fn admin_router() -> Router<AppState> {
-    Router::new().route("/admin/content/:key", get(admin_block).put(save_block))
+    Router::new().route("/admin/content/{key}", get(admin_block).put(save_block))
 }

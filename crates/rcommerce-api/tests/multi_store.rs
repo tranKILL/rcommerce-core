@@ -50,11 +50,13 @@ async fn call(
 
 /// A fresh, migrated database on the test server
 async fn fresh_database(admin: &sqlx::PgPool, server: &url::Url, name: &str) -> url::Url {
-    sqlx::query(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))
-        .execute(admin)
-        .await
-        .unwrap();
-    sqlx::query(&format!("CREATE DATABASE {name}"))
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DROP DATABASE IF EXISTS {name} WITH (FORCE)"
+    )))
+    .execute(admin)
+    .await
+    .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
         .execute(admin)
         .await
         .unwrap();
@@ -236,9 +238,11 @@ secret = "store-b-secret-0123456789abcdefghijklmnopqrstu"
 
     drop(app);
     for name in ["rc_multistore_a", "rc_multistore_b"] {
-        sqlx::query(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))
-            .execute(&admin)
-            .await
-            .ok();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP DATABASE IF EXISTS {name} WITH (FORCE)"
+        )))
+        .execute(&admin)
+        .await
+        .ok();
     }
 }

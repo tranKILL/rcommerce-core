@@ -160,9 +160,9 @@ pub async fn list_levels(pool: &PgPool, filter: &LevelFilter) -> Result<(Vec<Sto
         "product",
         "v.title NULLS FIRST, l.name, lv.id",
     )?;
-    let rows = sqlx::query_as::<_, StockLevelRow>(&format!(
+    let rows = sqlx::query_as::<_, StockLevelRow>(sqlx::AssertSqlSafe(format!(
         "SELECT {LEVEL_COLUMNS} {LEVEL_FROM} ORDER BY {order} LIMIT $5 OFFSET $6"
-    ))
+    )))
     .bind(filter.location_id)
     .bind(filter.product_id)
     .bind(q)
@@ -171,24 +171,25 @@ pub async fn list_levels(pool: &PgPool, filter: &LevelFilter) -> Result<(Vec<Sto
     .bind(offset)
     .fetch_all(pool)
     .await?;
-    let total: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) {LEVEL_FROM}"))
-        .bind(filter.location_id)
-        .bind(filter.product_id)
-        .bind(q)
-        .bind(filter.low_only)
-        .fetch_one(pool)
-        .await?;
+    let total: i64 =
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT COUNT(*) {LEVEL_FROM}")))
+            .bind(filter.location_id)
+            .bind(filter.product_id)
+            .bind(q)
+            .bind(filter.low_only)
+            .fetch_one(pool)
+            .await?;
     Ok((rows, total))
 }
 
 /// One stock level by id
 pub async fn get_level(pool: &PgPool, id: Uuid) -> Result<Option<StockLevelRow>> {
-    let row = sqlx::query_as::<_, StockLevelRow>(&format!(
+    let row = sqlx::query_as::<_, StockLevelRow>(sqlx::AssertSqlSafe(format!(
         "SELECT {LEVEL_COLUMNS} FROM inventory_levels lv \
          JOIN products p ON p.id = lv.product_id \
          JOIN inventory_locations l ON l.id = lv.location_id \
          LEFT JOIN product_variants v ON v.id = lv.variant_id WHERE lv.id = $1"
-    ))
+    )))
     .bind(id)
     .fetch_optional(pool)
     .await?;
@@ -642,13 +643,13 @@ pub async fn list_movements(
     let offset = (filter.page.unwrap_or(1).max(1) - 1) * per_page;
     let q = filter.q.as_deref().map(str::trim).filter(|q| !q.is_empty());
     let order = order_by(filter.sort.as_deref(), MOVEMENT_SORTS, "-date", "m.id")?;
-    let rows = sqlx::query_as::<_, MovementRow>(&format!(
+    let rows = sqlx::query_as::<_, MovementRow>(sqlx::AssertSqlSafe(format!(
         "SELECT m.id, m.product_id, m.variant_id, COALESCE(v.sku, p.sku) AS sku, \
          CASE WHEN v.id IS NULL THEN p.title ELSE p.title || ' – ' || v.title END AS title, \
          m.location_id, l.code AS location_code, m.quantity, m.movement_type::text AS movement_type, \
          m.reason, m.reference, m.notes, m.cost_per_unit, m.created_by, m.created_at \
          {MOVEMENT_FROM} ORDER BY {order} LIMIT $6 OFFSET $7"
-    ))
+    )))
     .bind(filter.location_id)
     .bind(filter.product_id)
     .bind(filter.from)
@@ -658,14 +659,16 @@ pub async fn list_movements(
     .bind(offset)
     .fetch_all(pool)
     .await?;
-    let total: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) {MOVEMENT_FROM}"))
-        .bind(filter.location_id)
-        .bind(filter.product_id)
-        .bind(filter.from)
-        .bind(filter.to)
-        .bind(q)
-        .fetch_one(pool)
-        .await?;
+    let total: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT COUNT(*) {MOVEMENT_FROM}"
+    )))
+    .bind(filter.location_id)
+    .bind(filter.product_id)
+    .bind(filter.from)
+    .bind(filter.to)
+    .bind(q)
+    .fetch_one(pool)
+    .await?;
     Ok((rows, total))
 }
 

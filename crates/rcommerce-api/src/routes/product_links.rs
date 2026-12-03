@@ -192,14 +192,14 @@ async fn replace(
 
 /// Public routes
 pub fn router() -> Router<AppState> {
-    Router::new().route("/products/:id/links", get(public_links))
+    Router::new().route("/products/{id}/links", get(public_links))
 }
 
 /// Staff routes (`products`)
 pub fn admin_router() -> Router<AppState> {
     Router::new()
         .route(
-            "/admin/products/:id/links",
+            "/admin/products/{id}/links",
             get(admin_links).put(save_links),
         )
         .route("/admin/links", get(report))

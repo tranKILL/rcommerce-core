@@ -189,7 +189,7 @@ async fn next_orders(
     state: &AppState,
     location: Option<Uuid>,
 ) -> Result<Vec<OrderResponse>, Error> {
-    let orders: Vec<rcommerce_core::models::Order> = sqlx::query_as(&format!(
+    let orders: Vec<rcommerce_core::models::Order> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {ORDER_COLUMNS} FROM orders \
          WHERE status::text IN ('confirmed', 'processing', 'on_hold') \
            AND metadata->'pickup'->>'ready_marked_at' IS NULL \
@@ -197,7 +197,7 @@ async fn next_orders(
            AND ($1::text IS NULL OR metadata->>'fulfillment_location_id' = $1) \
          ORDER BY COALESCE((metadata->'pickup'->>'ready_at')::timestamptz, created_at), id \
          LIMIT 8"
-    ))
+    )))
     .bind(location.map(|l| l.to_string()))
     .fetch_all(state.db.pool())
     .await?;

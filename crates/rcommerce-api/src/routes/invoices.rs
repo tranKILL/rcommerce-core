@@ -350,15 +350,15 @@ pub async fn send_peppol(
 pub fn protected_router() -> Router<AppState> {
     Router::new()
         .route("/invoices", get(my_invoices))
-        .route("/invoices/:id", get(get_invoice))
-        .route("/invoices/:id/pdf", get(invoice_pdf))
-        .route("/invoices/:id/ubl", get(invoice_ubl))
+        .route("/invoices/{id}", get(get_invoice))
+        .route("/invoices/{id}/pdf", get(invoice_pdf))
+        .route("/invoices/{id}/ubl", get(invoice_ubl))
 }
 
 /// Staff routes, guarded as order data (`orders:read` / `orders:write`)
 pub fn admin_router() -> Router<AppState> {
     Router::new()
         .route("/admin/invoices", get(list_invoices))
-        .route("/admin/invoices/:id/peppol", post(send_peppol))
-        .route("/admin/orders/:id/invoice", post(issue_invoice))
+        .route("/admin/invoices/{id}/peppol", post(send_peppol))
+        .route("/admin/orders/{id}/invoice", post(issue_invoice))
 }

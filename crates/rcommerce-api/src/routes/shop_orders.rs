@@ -351,14 +351,14 @@ async fn slip_pdf(
 pub fn admin_router() -> Router<AppState> {
     Router::new()
         .route(
-            "/admin/locations/:id/order-recipients",
+            "/admin/locations/{id}/order-recipients",
             get(list_recipients).put(put_recipients),
         )
         .route(
-            "/admin/locations/:id/order-recipients/test",
+            "/admin/locations/{id}/order-recipients/test",
             post(send_test),
         )
-        .route("/admin/orders/:id/slip.pdf", get(slip_pdf))
+        .route("/admin/orders/{id}/slip.pdf", get(slip_pdf))
 }
 
 #[cfg(test)]

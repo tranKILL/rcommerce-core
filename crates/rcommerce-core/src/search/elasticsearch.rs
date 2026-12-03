@@ -338,9 +338,9 @@ impl ElasticsearchCatalog {
         let mut total = 0usize;
         let mut after = Uuid::nil();
         loop {
-            let rows = sqlx::query_as::<_, ProductDocRow>(&format!(
+            let rows = sqlx::query_as::<_, ProductDocRow>(sqlx::AssertSqlSafe(format!(
                 "{DOC_SELECT} WHERE p.id > $1 ORDER BY p.id LIMIT $2"
-            ))
+            )))
             .bind(after)
             .bind(BULK_BATCH)
             .fetch_all(&self.pool)
@@ -385,11 +385,12 @@ impl ElasticsearchCatalog {
         if ids.is_empty() {
             return Ok(());
         }
-        let rows =
-            sqlx::query_as::<_, ProductDocRow>(&format!("{DOC_SELECT} WHERE p.id = ANY($1)"))
-                .bind(ids)
-                .fetch_all(&self.pool)
-                .await?;
+        let rows = sqlx::query_as::<_, ProductDocRow>(sqlx::AssertSqlSafe(format!(
+            "{DOC_SELECT} WHERE p.id = ANY($1)"
+        )))
+        .bind(ids)
+        .fetch_all(&self.pool)
+        .await?;
         let deleted: Vec<Uuid> = ids
             .iter()
             .filter(|id| !rows.iter().any(|r| r.id == **id))

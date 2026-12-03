@@ -75,11 +75,7 @@ pub async fn category_and_below(pool: &PgPool, id: Uuid) -> crate::Result<Vec<Uu
 /// (`category_and_below`), passed as values rather than a subquery so the
 /// planner knows how many products they hold: a small category is read from
 /// its products, not by walking the whole catalogue in the listing's order.
-pub fn push_filter(
-    qb: &mut QueryBuilder<'_, Postgres>,
-    filter: &ProductFilter,
-    categories: &[Uuid],
-) {
+pub fn push_filter(qb: &mut QueryBuilder<Postgres>, filter: &ProductFilter, categories: &[Uuid]) {
     qb.push(" WHERE 1=1");
     match filter.status {
         Some(ProductStatus::Active) => {
@@ -115,7 +111,7 @@ pub fn push_filter(
 }
 
 /// One search word: it must match the title, description, SKU or a variant SKU
-fn push_term(qb: &mut QueryBuilder<'_, Postgres>, term: String) {
+fn push_term(qb: &mut QueryBuilder<Postgres>, term: String) {
     qb.push(" AND (SELECT bool_or(catalog_search_text(field) LIKE '%' || catalog_search_text(")
         .push_bind(term)
         .push(
@@ -127,7 +123,7 @@ fn push_term(qb: &mut QueryBuilder<'_, Postgres>, term: String) {
 
 /// Append `ORDER BY`: an exact SKU match first when searching, then `sort`
 pub fn push_order(
-    qb: &mut QueryBuilder<'_, Postgres>,
+    qb: &mut QueryBuilder<Postgres>,
     filter: &ProductFilter,
     sort: Option<&SortParams>,
 ) -> crate::Result<()> {
@@ -193,7 +189,7 @@ mod tests {
         let mut qb = QueryBuilder::<Postgres>::new("SELECT * FROM products");
         push_filter(&mut qb, &filter, &[]);
         push_order(&mut qb, &filter, None).unwrap();
-        let sql = qb.sql();
+        let sql = qb.sql().as_str().to_owned();
         assert!(sql.contains("is_active = true"));
         assert!(sql.contains("price >= $1"));
         assert_eq!(sql.matches("catalog_search_text(").count(), 4);
@@ -209,7 +205,11 @@ mod tests {
         };
         let mut qb = QueryBuilder::<Postgres>::new("SELECT * FROM products");
         push_filter(&mut qb, &filter, &[Uuid::nil(), Uuid::max()]);
-        assert!(qb.sql().contains("category_id = ANY($1)"), "{}", qb.sql());
+        assert!(
+            qb.sql().as_str().contains("category_id = ANY($1)"),
+            "{}",
+            qb.sql().as_str()
+        );
     }
 
     #[test]

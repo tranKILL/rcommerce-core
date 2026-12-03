@@ -56,7 +56,7 @@ fn yes() -> bool {
 /// with a dot (no IP literal such as `x@[10.0.0.5]`, no bare host name)
 fn deliverable(email: &str) -> bool {
     let domain = email.rsplit_once('@').map(|(_, d)| d).unwrap_or_default();
-    validator::validate_email(email)
+    validator::ValidateEmail::validate_email(&email)
         && email.len() <= 254
         && domain.contains('.')
         && !domain.starts_with('[')
@@ -210,13 +210,13 @@ pub async fn claim_test(pool: &PgPool, location: Uuid) -> Result<bool> {
 
 /// The orders to send, oldest first
 pub async fn pending(pool: &PgPool, limit: i64) -> Result<Vec<PendingOrder>> {
-    let rows = sqlx::query(&format!(
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT id, metadata->>'fulfillment_location_id' AS location, \
                 COALESCE(metadata->>'admin_notified', 'false') = 'true' AS admin_notified \
          FROM orders WHERE NOT draft AND status::text IN {PAID} AND NOT {TILL_SALE} \
            AND metadata->>'shop_notified' IS NULL AND created_at > NOW() - INTERVAL '1 day' \
          ORDER BY created_at LIMIT $1"
-    ))
+    )))
     .bind(limit)
     .fetch_all(pool)
     .await?;

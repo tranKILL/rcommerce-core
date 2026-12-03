@@ -17,11 +17,13 @@ use uuid::Uuid;
 
 /// A fresh, migrated database next to the one in `server_url`
 async fn fresh_database(admin: &PgPool, server_url: &str, name: &str) -> PgPool {
-    sqlx::query(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))
-        .execute(admin)
-        .await
-        .unwrap();
-    sqlx::query(&format!("CREATE DATABASE {name}"))
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DROP DATABASE IF EXISTS {name} WITH (FORCE)"
+    )))
+    .execute(admin)
+    .await
+    .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
         .execute(admin)
         .await
         .unwrap();
@@ -37,7 +39,7 @@ async fn fresh_database(admin: &PgPool, server_url: &str, name: &str) -> PgPool 
     pool
 }
 
-async fn exec(pool: &PgPool, sql: &str, ids: &[Uuid]) {
+async fn exec(pool: &PgPool, sql: &'static str, ids: &[Uuid]) {
     let mut query = sqlx::query(sql);
     for id in ids {
         query = query.bind(*id);
@@ -78,7 +80,7 @@ struct Ids {
     o1: Uuid,
 }
 
-async fn count(pool: &PgPool, sql: &str, id: Uuid) -> i64 {
+async fn count(pool: &PgPool, sql: &'static str, id: Uuid) -> i64 {
     sqlx::query_scalar(sql)
         .bind(id)
         .fetch_one(pool)
@@ -271,9 +273,11 @@ async fn stores_copy_their_assortment_from_the_catalogue() {
     src.close().await;
     dst.close().await;
     for name in ["rc_catsync_src", "rc_catsync_dst"] {
-        sqlx::query(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))
-            .execute(&admin)
-            .await
-            .ok();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP DATABASE IF EXISTS {name} WITH (FORCE)"
+        )))
+        .execute(&admin)
+        .await
+        .ok();
     }
 }

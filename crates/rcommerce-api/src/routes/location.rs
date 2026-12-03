@@ -363,12 +363,12 @@ pub async fn delete_location_translation(
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/locations", get(list_locations))
-        .route("/locations/:id_or_slug", get(get_location))
+        .route("/locations/{id_or_slug}", get(get_location))
         .route(
-            "/locations/:id_or_slug/availability",
+            "/locations/{id_or_slug}/availability",
             get(location_availability),
         )
-        .route("/products/:id/availability", get(product_availability))
+        .route("/products/{id}/availability", get(product_availability))
 }
 
 /// Location management routes (behind the admin middleware: global admins,
@@ -379,19 +379,22 @@ pub fn admin_router() -> Router<AppState> {
             "/admin/locations",
             get(admin_list_locations).post(create_location),
         )
-        .route("/admin/locations/:id", put(update_location))
-        .route("/admin/locations/:id/opening-hours", put(put_opening_hours))
-        .route("/admin/locations/:id/closures", post(add_closure))
+        .route("/admin/locations/{id}", put(update_location))
         .route(
-            "/admin/locations/:id/closures/:closure_id",
+            "/admin/locations/{id}/opening-hours",
+            put(put_opening_hours),
+        )
+        .route("/admin/locations/{id}/closures", post(add_closure))
+        .route(
+            "/admin/locations/{id}/closures/{closure_id}",
             delete(delete_closure),
         )
         .route(
-            "/admin/locations/:id/translations",
+            "/admin/locations/{id}/translations",
             get(list_location_translations),
         )
         .route(
-            "/admin/locations/:id/translations/:locale",
+            "/admin/locations/{id}/translations/{locale}",
             put(put_location_translation).delete(delete_location_translation),
         )
 }

@@ -105,7 +105,7 @@ fn contains_pattern(text: &str) -> String {
 
 /// The WHERE clause shared by the count and the page queries
 fn push_filters(
-    qb: &mut QueryBuilder<'_, Postgres>,
+    qb: &mut QueryBuilder<Postgres>,
     customer: Option<Uuid>,
     status: Option<&'static str>,
     query: &OrderListQuery,

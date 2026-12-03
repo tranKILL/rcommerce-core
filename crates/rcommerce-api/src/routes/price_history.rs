@@ -66,7 +66,7 @@ async fn promotion(
 /// Staff routes (the staff middleware checks each area's resource)
 pub fn admin_router() -> Router<AppState> {
     Router::new()
-        .route("/admin/products/:id/price-history", get(product))
-        .route("/admin/customers/:id/price-history", get(customer))
-        .route("/admin/promotions/:id/uses", get(promotion))
+        .route("/admin/products/{id}/price-history", get(product))
+        .route("/admin/customers/{id}/price-history", get(customer))
+        .route("/admin/promotions/{id}/uses", get(promotion))
 }

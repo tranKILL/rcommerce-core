@@ -149,7 +149,7 @@ impl DashboardService {
                      fulfillment_status::text = 'shipped' AS shipped \
                    FROM orders WHERE {ORDER_SCOPE}) o"
         );
-        let work = sqlx::query_as::<_, OrderWork>(&sql)
+        let work = sqlx::query_as::<_, OrderWork>(sqlx::AssertSqlSafe(sql))
             .bind(location.map(|l| l.to_string()))
             .fetch_one(&self.pool)
             .await?;
@@ -167,11 +167,12 @@ impl DashboardService {
                AND created_at > NOW() - INTERVAL '70 days' \
              GROUP BY 1 ORDER BY 1"
         );
-        let rows: Vec<(NaiveDate, i64, Decimal, Decimal)> = sqlx::query_as(&sql)
-            .bind(location.map(|l| l.to_string()))
-            .bind(self.timezone.name())
-            .fetch_all(&self.pool)
-            .await?;
+        let rows: Vec<(NaiveDate, i64, Decimal, Decimal)> =
+            sqlx::query_as(sqlx::AssertSqlSafe(sql))
+                .bind(location.map(|l| l.to_string()))
+                .bind(self.timezone.name())
+                .fetch_all(&self.pool)
+                .await?;
         let days = rows
             .into_iter()
             .map(|(date, orders, revenue, revenue_excl_vat)| DayTakings {

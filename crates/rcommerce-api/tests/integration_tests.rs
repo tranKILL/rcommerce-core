@@ -5405,7 +5405,7 @@ async fn fake_peppyrus() -> (String, FakePeppyrus) {
     let app = Router::new()
         .route("/v1/peppol/lookup", get(lookup))
         .route("/v1/message", axum::routing::post(message))
-        .route("/v1/message/:id", get(status))
+        .route("/v1/message/{id}", get(status))
         .with_state(fake.clone());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/v1", listener.local_addr().unwrap());

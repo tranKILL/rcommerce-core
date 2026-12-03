@@ -230,22 +230,22 @@ pub fn admin_router() -> Router<AppState> {
             "/admin/inventory/transfers",
             get(list_transfers).post(create_transfer),
         )
-        .route("/admin/inventory/transfers/:id", get(get_transfer))
-        .route("/admin/inventory/transfers/:id/ship", post(ship_transfer))
+        .route("/admin/inventory/transfers/{id}", get(get_transfer))
+        .route("/admin/inventory/transfers/{id}/ship", post(ship_transfer))
         .route(
-            "/admin/inventory/transfers/:id/receive",
+            "/admin/inventory/transfers/{id}/receive",
             post(receive_transfer),
         )
         .route(
-            "/admin/inventory/transfers/:id/cancel",
+            "/admin/inventory/transfers/{id}/cancel",
             post(cancel_transfer),
         )
         .route(
             "/admin/inventory/counts",
             get(list_counts).post(create_count),
         )
-        .route("/admin/inventory/counts/:id", get(get_count))
-        .route("/admin/inventory/counts/:id/lines", post(count_line))
-        .route("/admin/inventory/counts/:id/apply", post(apply_count))
-        .route("/admin/inventory/counts/:id/cancel", post(cancel_count))
+        .route("/admin/inventory/counts/{id}", get(get_count))
+        .route("/admin/inventory/counts/{id}/lines", post(count_line))
+        .route("/admin/inventory/counts/{id}/apply", post(apply_count))
+        .route("/admin/inventory/counts/{id}/cancel", post(cancel_count))
 }

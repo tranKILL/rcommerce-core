@@ -194,19 +194,19 @@ pub async fn create_download(
 /// Public download routes: the token in the path is the credential
 pub fn router() -> Router<AppState> {
     Router::new()
-        .route("/downloads/:token", get(download_file))
-        .route("/downloads/:token/info", get(get_download_info))
+        .route("/downloads/{token}", get(download_file))
+        .route("/downloads/{token}/info", get(get_download_info))
 }
 
 /// Download routes for signed-in customers (mounted behind auth_middleware)
 pub fn protected_router() -> Router<AppState> {
-    Router::new().route("/orders/:id/downloads", get(list_order_downloads))
+    Router::new().route("/orders/{id}/downloads", get(list_order_downloads))
 }
 
 /// Admin download routes (mounted behind admin_middleware)
 pub fn admin_router() -> Router<AppState> {
     Router::new().route(
-        "/admin/orders/:id/items/:item_id/downloads",
+        "/admin/orders/{id}/items/{item_id}/downloads",
         post(create_download),
     )
 }

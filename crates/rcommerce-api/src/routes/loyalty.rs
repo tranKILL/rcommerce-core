@@ -121,7 +121,7 @@ async fn card_owner(
 pub fn protected_router() -> Router<AppState> {
     Router::new()
         .route("/customers/me/loyalty", get(my_loyalty))
-        .route("/carts/:id/loyalty", put(redeem_on_cart))
+        .route("/carts/{id}/loyalty", put(redeem_on_cart))
 }
 
 /// Staff routes (settings: `settings`, the rest: `customers`)
@@ -131,7 +131,7 @@ pub fn admin_router() -> Router<AppState> {
             "/admin/loyalty/settings",
             get(settings).put(update_settings),
         )
-        .route("/admin/loyalty/customers/:id", get(customer_points))
-        .route("/admin/loyalty/customers/:id/adjust", post(adjust))
-        .route("/admin/loyalty/cards/:card", get(card_owner))
+        .route("/admin/loyalty/customers/{id}", get(customer_points))
+        .route("/admin/loyalty/customers/{id}/adjust", post(adjust))
+        .route("/admin/loyalty/cards/{card}", get(card_owner))
 }

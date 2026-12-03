@@ -174,9 +174,12 @@ pub fn admin_router() -> Router<AppState> {
     Router::new()
         .route("/admin/price-lists", get(list).post(create))
         .route(
-            "/admin/price-lists/:id",
+            "/admin/price-lists/{id}",
             get(get_one).put(update).delete(remove),
         )
-        .route("/admin/price-lists/:id/rules", post(add_rule))
-        .route("/admin/price-lists/:id/rules/:rule_id", delete(remove_rule))
+        .route("/admin/price-lists/{id}/rules", post(add_rule))
+        .route(
+            "/admin/price-lists/{id}/rules/{rule_id}",
+            delete(remove_rule),
+        )
 }

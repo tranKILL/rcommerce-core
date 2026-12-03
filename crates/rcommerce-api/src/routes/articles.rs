@@ -321,10 +321,10 @@ async fn media_remove(
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/articles", get(list_articles))
-        .route("/articles/:slug", get(get_article))
+        .route("/articles/{slug}", get(get_article))
         .route("/article-categories", get(categories::public_list))
-        .route("/products/:id/articles", get(product_articles))
-        .route("/media/:file", get(media_file))
+        .route("/products/{id}/articles", get(product_articles))
+        .route("/media/{file}", get(media_file))
 }
 
 /// Staff routes (`content`)
@@ -332,7 +332,7 @@ pub fn admin_router() -> Router<AppState> {
     Router::new()
         .route("/admin/articles", get(admin_list).post(create_article))
         .route(
-            "/admin/articles/:id",
+            "/admin/articles/{id}",
             get(admin_get).put(update_article).delete(delete_article),
         )
         .route(
@@ -340,7 +340,7 @@ pub fn admin_router() -> Router<AppState> {
             get(categories::admin_list).post(categories::create),
         )
         .route(
-            "/admin/article-categories/:id",
+            "/admin/article-categories/{id}",
             axum::routing::put(categories::update).delete(categories::remove),
         )
         .route(
@@ -349,7 +349,7 @@ pub fn admin_router() -> Router<AppState> {
                 .post(upload)
                 .layer(DefaultBodyLimit::max(media::MAX_UPLOAD_BYTES + 64 * 1024)),
         )
-        .route("/admin/media/:id", axum::routing::delete(media_remove))
+        .route("/admin/media/{id}", axum::routing::delete(media_remove))
 }
 
 /// Checked category input (kind, slug, names)

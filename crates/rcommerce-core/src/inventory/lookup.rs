@@ -64,7 +64,7 @@ pub async fn find(pool: &PgPool, code: &str) -> Result<Option<StockLookup>> {
 
 /// A variant first (its own GTIN or SKU), then a product; active ones first
 async fn item(pool: &PgPool, code: &str) -> Result<Option<CodeHit>> {
-    let hit = sqlx::query_as(&format!(
+    let hit = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "WITH found AS ( \
            SELECT v.product_id, v.id AS variant_id, v.title AS variant_title, v.sku, v.gtin, \
                   COALESCE(v.price, p.price) AS price, 0 AS rank \
@@ -83,7 +83,7 @@ async fn item(pool: &PgPool, code: &str) -> Result<Option<CodeHit>> {
          ORDER BY f.rank, p.is_active DESC LIMIT 1",
         v_gtin = gtin13_sql("v.gtin"),
         p_gtin = gtin13_sql("p.gtin"),
-    ))
+    )))
     .bind(gtin13(code))
     .bind(code)
     .fetch_optional(pool)

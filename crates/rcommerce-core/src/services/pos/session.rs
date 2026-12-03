@@ -182,9 +182,9 @@ impl TillSessions {
 
     /// A session
     pub async fn get(&self, id: Uuid) -> Result<TillSession> {
-        sqlx::query_as(&format!(
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {SESSION_COLUMNS} {SESSION_FROM} WHERE s.id = $1"
-        ))
+        )))
         .bind(id)
         .fetch_optional(&self.pool)
         .await?
@@ -193,10 +193,10 @@ impl TillSessions {
 
     /// The cashier's open session, if any
     pub async fn current(&self, cashier: Uuid) -> Result<Option<TillSession>> {
-        let session = sqlx::query_as(&format!(
+        let session = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {SESSION_COLUMNS} {SESSION_FROM} \
              WHERE s.cashier_id = $1 AND s.closed_at IS NULL"
-        ))
+        )))
         .bind(cashier)
         .fetch_optional(&self.pool)
         .await?;
@@ -205,10 +205,10 @@ impl TillSessions {
 
     /// Sessions, newest first, of one branch or all
     pub async fn list(&self, location: Option<Uuid>, limit: i64) -> Result<Vec<TillSession>> {
-        let sessions = sqlx::query_as(&format!(
+        let sessions = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {SESSION_COLUMNS} {SESSION_FROM} \
              WHERE ($1::uuid IS NULL OR s.location_id = $1) ORDER BY s.opened_at DESC LIMIT $2"
-        ))
+        )))
         .bind(location)
         .bind(limit.clamp(1, 200))
         .fetch_all(&self.pool)

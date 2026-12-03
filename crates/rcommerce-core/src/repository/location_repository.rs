@@ -63,15 +63,17 @@ impl LocationRepository {
         public_only: bool,
         locale: Option<&str>,
     ) -> Result<Vec<StoreLocation>> {
-        Ok(sqlx::query_as::<_, StoreLocation>(&format!(
-            "{LOCATION_SELECT}
+        Ok(
+            sqlx::query_as::<_, StoreLocation>(sqlx::AssertSqlSafe(format!(
+                "{LOCATION_SELECT}
              WHERE NOT $2 OR (l.is_public AND l.is_active)
              ORDER BY l.sort_order, l.name"
-        ))
-        .bind(locale)
-        .bind(public_only)
-        .fetch_all(&self.pool)
-        .await?)
+            )))
+            .bind(locale)
+            .bind(public_only)
+            .fetch_all(&self.pool)
+            .await?,
+        )
     }
 
     /// One location by id or slug
@@ -81,16 +83,18 @@ impl LocationRepository {
         public_only: bool,
         locale: Option<&str>,
     ) -> Result<Option<StoreLocation>> {
-        Ok(sqlx::query_as::<_, StoreLocation>(&format!(
-            "{LOCATION_SELECT}
+        Ok(
+            sqlx::query_as::<_, StoreLocation>(sqlx::AssertSqlSafe(format!(
+                "{LOCATION_SELECT}
              WHERE (l.id = $3 OR l.slug = $4) AND (NOT $2 OR (l.is_public AND l.is_active))"
-        ))
-        .bind(locale)
-        .bind(public_only)
-        .bind(Uuid::parse_str(id_or_slug).ok())
-        .bind(id_or_slug)
-        .fetch_optional(&self.pool)
-        .await?)
+            )))
+            .bind(locale)
+            .bind(public_only)
+            .bind(Uuid::parse_str(id_or_slug).ok())
+            .bind(id_or_slug)
+            .fetch_optional(&self.pool)
+            .await?,
+        )
     }
 
     /// Weekly hours of several locations, in one query

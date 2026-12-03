@@ -556,12 +556,12 @@ impl Articles {
         let q = q
             .map(|q| q.replace(['%', '_'], ""))
             .filter(|q| !q.trim().is_empty());
-        let rows = sqlx::query_as::<_, ArticleSummary>(&format!(
+        let rows = sqlx::query_as::<_, ArticleSummary>(sqlx::AssertSqlSafe(format!(
             "SELECT {SUMMARY_COLUMNS} FROM articles a {} WHERE {} \
              ORDER BY COALESCE(a.published_at, a.updated_at) DESC LIMIT $5 OFFSET $6",
             joins(),
             admin_filter(3, 4)
-        ))
+        )))
         .bind(locale)
         .bind(locale)
         .bind(kind)
@@ -570,10 +570,10 @@ impl Articles {
         .bind(offset)
         .fetch_all(&self.pool)
         .await?;
-        let total: i64 = sqlx::query_scalar(&format!(
+        let total: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT COUNT(*) FROM articles a WHERE {}",
             admin_filter(1, 2)
-        ))
+        )))
         .bind(kind)
         .bind(q.as_deref())
         .fetch_one(&self.pool)
@@ -589,12 +589,12 @@ impl Articles {
         locale: &str,
         fallback: &str,
     ) -> Result<(Vec<ArticleSummary>, i64)> {
-        let rows = sqlx::query_as::<_, ArticleSummary>(&format!(
+        let rows = sqlx::query_as::<_, ArticleSummary>(sqlx::AssertSqlSafe(format!(
             "SELECT {SUMMARY_COLUMNS} FROM articles a {} WHERE {} \
              ORDER BY a.published_at DESC, a.id LIMIT $5 OFFSET $6",
             joins(),
             list_filter(3, 4)
-        ))
+        )))
         .bind(locale)
         .bind(fallback)
         .bind(query.kind.as_deref())
@@ -603,11 +603,11 @@ impl Articles {
         .bind((query.page - 1) * query.per_page)
         .fetch_all(&self.pool)
         .await?;
-        let total: i64 = sqlx::query_scalar(&format!(
+        let total: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT COUNT(*) FROM articles a \
              LEFT JOIN article_categories c ON c.id = a.category_id WHERE {}",
             list_filter(1, 2)
-        ))
+        )))
         .bind(query.kind.as_deref())
         .bind(query.category.as_deref())
         .fetch_one(&self.pool)
@@ -617,10 +617,10 @@ impl Articles {
 
     /// One article shoppers may see now, by slug
     pub async fn get(&self, slug: &str, locale: &str, fallback: &str) -> Result<Option<Article>> {
-        let summary = sqlx::query_as::<_, ArticleSummary>(&format!(
+        let summary = sqlx::query_as::<_, ArticleSummary>(sqlx::AssertSqlSafe(format!(
             "SELECT {SUMMARY_COLUMNS} FROM articles a {} WHERE {VISIBLE} AND a.slug = $3",
             joins()
-        ))
+        )))
         .bind(locale)
         .bind(fallback)
         .bind(slug)
@@ -686,12 +686,12 @@ impl Articles {
         locale: &str,
         fallback: &str,
     ) -> Result<Vec<ArticleSummary>> {
-        Ok(sqlx::query_as::<_, ArticleSummary>(&format!(
+        Ok(sqlx::query_as::<_, ArticleSummary>(sqlx::AssertSqlSafe(format!(
             "SELECT {SUMMARY_COLUMNS} FROM product_articles pa JOIN articles a ON a.id = pa.article_id \
              {} WHERE pa.product_id = $3 AND {VISIBLE} ORDER BY pa.position, a.published_at DESC \
              LIMIT 20",
             joins()
-        ))
+        )))
         .bind(locale)
         .bind(fallback)
         .bind(product)

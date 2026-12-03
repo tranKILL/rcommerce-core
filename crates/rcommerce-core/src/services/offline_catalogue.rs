@@ -76,12 +76,12 @@ const NO_VARIANT: Uuid = Uuid::nil();
 /// The catalogue's version in `locale` (each row's fields hashed in place:
 /// a record's text keeps NULLs apart from empty or moved values)
 pub async fn version(pool: &PgPool, locale: &str) -> Result<OfflineVersion> {
-    Ok(sqlx::query_as(&format!(
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "{ITEMS} SELECT COALESCE(md5(string_agg(row(product_id, variant_id, sku, \
                 gtin, title, variant_title, price, currency, slug, image, category)::text, chr(30) \
                 ORDER BY product_id, COALESCE(variant_id, $2))), md5('')) AS version, \
                 COUNT(*) AS count FROM items"
-    ))
+    )))
     .bind(locale)
     .bind(NO_VARIANT)
     .fetch_one(pool)
@@ -221,12 +221,12 @@ pub async fn page(
         Some(cursor) => parse_cursor(cursor)?,
         None => (NO_VARIANT, NO_VARIANT),
     };
-    let items: Vec<OfflineItem> = sqlx::query_as(&format!(
+    let items: Vec<OfflineItem> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "{ITEMS} SELECT * FROM items \
          WHERE ($2::uuid = $4 AND $3::uuid = $4 AND $5) \
             OR (product_id, COALESCE(variant_id, $4)) > ($2, $3) \
          ORDER BY product_id, COALESCE(variant_id, $4) LIMIT $6"
-    ))
+    )))
     .bind(locale)
     .bind(after_product)
     .bind(after_variant)

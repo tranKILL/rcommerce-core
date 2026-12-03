@@ -393,7 +393,7 @@ impl CatalogI18nRepository {
     #[allow(clippy::too_many_arguments)]
     async fn search_page(
         &self,
-        sql: &str,
+        sql: &'static str,
         query: &str,
         words: Option<&str>,
         locale: Option<&str>,
@@ -425,7 +425,7 @@ impl CatalogI18nRepository {
     #[allow(clippy::too_many_arguments)]
     async fn search_rows(
         &self,
-        sql: &str,
+        sql: &'static str,
         query: &str,
         words: Option<&str>,
         locale: Option<&str>,

@@ -3,10 +3,8 @@
 //! without look-alikes), so only an Argon2id hash with its own random salt is stored
 //! (ASVS asks for a password hash below 112 bits).
 
-use argon2::password_hash::SaltString;
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier};
-use password_hash::rand_core::OsRng;
-use rand::Rng;
+use rand::RngExt;
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -20,9 +18,9 @@ const LENGTH: usize = 12;
 
 /// One new code, grouped by four for reading: `ABCD-EFGH-JKMN`
 pub fn new_code() -> String {
-    let mut rng = rand::thread_rng();
+    let mut rng = rand::rng();
     let raw: String = (0..LENGTH)
-        .map(|_| ALPHABET[rng.gen_range(0..ALPHABET.len())] as char)
+        .map(|_| ALPHABET[rng.random_range(0..ALPHABET.len())] as char)
         .collect();
     format!("{}-{}-{}", &raw[0..4], &raw[4..8], &raw[8..12])
 }
@@ -36,9 +34,8 @@ pub fn normalize(code: &str) -> String {
 }
 
 fn hash(code: &str) -> Result<String> {
-    let salt = SaltString::generate(&mut OsRng);
     Argon2::default()
-        .hash_password(normalize(code).as_bytes(), &salt)
+        .hash_password(normalize(code).as_bytes())
         .map(|h| h.to_string())
         .map_err(|e| Error::internal(format!("Failed to hash a recovery code: {e}")))
 }

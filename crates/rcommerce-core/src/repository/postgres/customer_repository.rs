@@ -380,7 +380,7 @@ impl CustomerRepositoryTrait for PostgresCustomerRepository {
         );
 
         // Build query with explicit binds
-        let mut query_builder = sqlx::query_as::<_, Customer>(&query);
+        let mut query_builder = sqlx::query_as::<_, Customer>(sqlx::AssertSqlSafe(query));
 
         if let Some(email) = request.email {
             query_builder = query_builder.bind(email);

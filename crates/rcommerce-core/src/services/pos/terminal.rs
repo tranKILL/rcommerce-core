@@ -192,10 +192,10 @@ impl Terminals {
         }
         let amount = amount.round_dp(2);
         let state = self.terminal.start(refund, amount).await?;
-        let transaction = sqlx::query_as(&format!(
+        let transaction = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "INSERT INTO terminal_transactions (session_id, provider, reference, kind, amount, status, raw) \
              VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING {TRANSACTION_COLUMNS}"
-        ))
+        )))
         .bind(session)
         .bind(self.terminal.provider())
         .bind(&state.reference)
@@ -231,9 +231,9 @@ impl Terminals {
     }
 
     async fn stored(&self, id: Uuid) -> Result<TerminalTransaction> {
-        sqlx::query_as(&format!(
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {TRANSACTION_COLUMNS} FROM terminal_transactions WHERE id = $1"
-        ))
+        )))
         .bind(id)
         .fetch_optional(&self.pool)
         .await?
@@ -241,10 +241,10 @@ impl Terminals {
     }
 
     async fn update(&self, id: Uuid, state: &TerminalState) -> Result<TerminalTransaction> {
-        let transaction = sqlx::query_as(&format!(
+        let transaction = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "UPDATE terminal_transactions SET status = $2, raw = $3, updated_at = NOW() \
              WHERE id = $1 RETURNING {TRANSACTION_COLUMNS}"
-        ))
+        )))
         .bind(id)
         .bind(state.status.as_str())
         .bind(&state.raw)

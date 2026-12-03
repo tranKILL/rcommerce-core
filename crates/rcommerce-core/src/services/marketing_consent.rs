@@ -5,7 +5,7 @@
 //! row with its own unsubscribe link.
 
 use chrono::{DateTime, Utc};
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use serde::Serialize;
 use sha2::Sha256;
 use sqlx::{FromRow, PgPool};
@@ -217,7 +217,7 @@ pub async fn count(
     default_locale: &str,
 ) -> Result<i64> {
     let query = list_query(audience, "COUNT(*)");
-    Ok(sqlx::query_scalar(&query)
+    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(query))
         .bind(lang)
         .bind(default_locale)
         .fetch_one(pool)
@@ -234,7 +234,7 @@ pub async fn recipients(
     let select = "c.id, c.email, c.first_name, c.last_name, c.locale, co.name AS company, \
                   k.created_at AS consented_at, k.source AS consent_source";
     let query = format!("{} ORDER BY lower(c.email)", list_query(audience, select));
-    Ok(sqlx::query_as::<_, Recipient>(&query)
+    Ok(sqlx::query_as::<_, Recipient>(sqlx::AssertSqlSafe(query))
         .bind(lang)
         .bind(default_locale)
         .fetch_all(pool)

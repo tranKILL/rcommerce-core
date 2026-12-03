@@ -4,7 +4,7 @@
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use chrono::{DateTime, Utc};
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use serde::Serialize;
 use serde_json::Value;
 use sha2::Sha256;
@@ -85,7 +85,7 @@ pub async fn history(pool: &PgPool, customer_id: Uuid, near: &Attempt) -> Result
                 WHERE customer_id = $1 AND disowned_at IS NOT NULL AND device_id IS NOT NULL)) \
          ORDER BY at DESC LIMIT $3"
     );
-    let rows = sqlx::query(&sql)
+    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(customer_id)
         .bind(KEPT_DAYS)
         .bind(HISTORY_ROWS)
@@ -105,7 +105,7 @@ pub async fn history(pool: &PgPool, customer_id: Uuid, near: &Attempt) -> Result
            AND ($6 OR device_id = $4 OR ip::inet <<= $5::cidr) \
          ORDER BY at DESC LIMIT $3"
     );
-    let failures = sqlx::query(&sql)
+    let failures = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(customer_id)
         .bind(FAILURE_WINDOW_MINUTES as i32)
         .bind(RECENT_FAILURES)
@@ -334,7 +334,7 @@ pub async fn recent(pool: &PgPool, customer_id: Uuid, limit: i64) -> Result<Vec<
         "SELECT {SIGN_IN_COLUMNS} FROM sign_in_attempts a \
          WHERE a.customer_id = $1 ORDER BY a.at DESC LIMIT $2"
     );
-    let rows = sqlx::query(&sql)
+    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(customer_id)
         .bind(limit)
         .fetch_all(pool)
@@ -364,7 +364,7 @@ pub async fn high_risk(
          WHERE a.level = 'high' AND ($2::timestamptz IS NULL OR a.at < $2) \
          ORDER BY a.at DESC LIMIT $1"
     );
-    let rows = sqlx::query(&sql)
+    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(limit)
         .bind(before)
         .fetch_all(pool)
@@ -456,9 +456,9 @@ fn token_hash(token: &str) -> String {
 
 /// A new "This wasn't me" token for attempt `id` (only its hash is kept)
 pub async fn disown_token(pool: &PgPool, id: Uuid) -> Result<String> {
-    use rand::RngCore;
+    use rand::Rng;
     let mut bytes = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut bytes);
+    rand::rng().fill_bytes(&mut bytes);
     let token = URL_SAFE_NO_PAD.encode(bytes);
     sqlx::query("UPDATE sign_in_attempts SET disown_token_hash = $2 WHERE id = $1")
         .bind(id)
@@ -518,9 +518,9 @@ pub async fn disown(pool: &PgPool, token: &str) -> Result<Option<Disowned>> {
         .execute(&mut *tx)
         .await?;
     for (table, added) in ADDED_FACTORS {
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DELETE FROM {table} WHERE customer_id = $1 AND ({added})"
-        ))
+        )))
         .bind(found.customer_id)
         .bind(since)
         .execute(&mut *tx)

@@ -276,7 +276,7 @@ pub fn protected_router() -> Router<AppState> {
 /// Staff routes: a customer's history (`customers`), the export (`exports`)
 pub fn admin_router() -> Router<AppState> {
     Router::new()
-        .route("/admin/customers/:id/marketing", get(of_customer))
+        .route("/admin/customers/{id}/marketing", get(of_customer))
         .route("/admin/exports/marketing/count", get(export_count))
         .route("/admin/exports/marketing.csv", get(export_csv))
 }

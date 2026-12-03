@@ -136,20 +136,21 @@ fn scope_filter(scope: &str) -> &'static str {
 /// How many active products the draft covers, and a sample of them
 async fn covered(pool: &PgPool, p: &NewPromotion) -> Result<(i64, Vec<Covered>)> {
     let filter = scope_filter(&p.scope);
-    let reach: i64 = sqlx::query_scalar(&format!(
+    let reach: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT COUNT(*) FROM products p WHERE p.is_active AND {filter}"
-    ))
+    )))
     .bind(p.target_id)
     .fetch_one(pool)
     .await?;
-    let rows: Vec<(Uuid, String, Option<String>, Decimal)> = sqlx::query_as(&format!(
-        "SELECT p.id, p.title, p.sku, p.price FROM products p WHERE p.is_active AND {filter} \
+    let rows: Vec<(Uuid, String, Option<String>, Decimal)> =
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT p.id, p.title, p.sku, p.price FROM products p WHERE p.is_active AND {filter} \
          ORDER BY p.created_at DESC, p.id LIMIT $2"
-    ))
-    .bind(p.target_id)
-    .bind(COVERED_SAMPLE)
-    .fetch_all(pool)
-    .await?;
+        )))
+        .bind(p.target_id)
+        .bind(COVERED_SAMPLE)
+        .fetch_all(pool)
+        .await?;
     let ids: Vec<Uuid> = rows.iter().map(|r| r.0).collect();
     let categories = categories_of(pool, &ids).await?;
     Ok((

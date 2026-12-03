@@ -360,7 +360,7 @@ async fn record_event(
 /// `GET`, `pos:write` otherwise)
 pub fn admin_router() -> Router<AppState> {
     Router::new()
-        .route("/admin/pos/orders/:id/returnable", get(get_returnable))
+        .route("/admin/pos/orders/{id}/returnable", get(get_returnable))
         .route("/admin/pos/returns/preview", post(preview))
         .route("/admin/pos/returns", post(take_back))
 }

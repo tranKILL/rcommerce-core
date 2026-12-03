@@ -111,8 +111,8 @@ pub fn admin_router() -> Router<AppState> {
         .route("/admin/promotions", get(list).post(create))
         .route("/admin/promotions/preview", post(preview))
         .route(
-            "/admin/promotions/:id",
+            "/admin/promotions/{id}",
             get(get_one).put(replace).delete(remove),
         )
-        .route("/admin/promotions/:id/active", post(set_active))
+        .route("/admin/promotions/{id}/active", post(set_active))
 }

@@ -138,7 +138,7 @@ async fn card_holder(pool: &PgPool, card: &str) -> Result<Option<CustomerHit>> {
 /// A variant first (its own GTIN or SKU), then a product
 async fn product(pool: &PgPool, code: &str, location: Uuid) -> Result<Option<ProductHit>> {
     let gtin = gtin13(code);
-    let hit = sqlx::query_as(&format!(
+    let hit = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "WITH found AS ( \
            SELECT v.product_id, v.id AS variant_id, v.title AS variant_title, v.sku, v.gtin, \
                   COALESCE(v.price, p.price) AS price, 0 AS rank \
@@ -156,7 +156,7 @@ async fn product(pool: &PgPool, code: &str, location: Uuid) -> Result<Option<Pro
          ORDER BY f.rank, p.is_active DESC LIMIT 1",
         v_gtin = gtin13_sql("v.gtin"),
         p_gtin = gtin13_sql("p.gtin"),
-    ))
+    )))
     .bind(gtin)
     .bind(code)
     .bind(location)

@@ -145,10 +145,11 @@ impl Transfers {
 
     /// One transfer with its lines
     pub async fn get(&self, id: Uuid) -> Result<Option<Transfer>> {
-        let head: Option<Transfer> = sqlx::query_as(&format!("{HEAD} WHERE t.id = $1"))
-            .bind(id)
-            .fetch_optional(&self.pool)
-            .await?;
+        let head: Option<Transfer> =
+            sqlx::query_as(sqlx::AssertSqlSafe(format!("{HEAD} WHERE t.id = $1")))
+                .bind(id)
+                .fetch_optional(&self.pool)
+                .await?;
         let Some(mut transfer) = head else {
             return Ok(None);
         };
@@ -161,10 +162,10 @@ impl Transfers {
         let per_page = filter.per_page.unwrap_or(50).clamp(1, 200);
         let offset = (filter.page.unwrap_or(1).clamp(1, 10_000) - 1) * per_page;
         let (clause, direction) = list_clause(filter.direction.as_deref())?;
-        let mut transfers: Vec<Transfer> = sqlx::query_as(&format!(
+        let mut transfers: Vec<Transfer> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "{HEAD} WHERE {clause} AND ($3::text IS NULL OR t.status = $3) \
              ORDER BY t.created_at DESC, t.id LIMIT $4 OFFSET $5"
-        ))
+        )))
         .bind(filter.location_id)
         .bind(direction)
         .bind(filter.status.as_deref())
@@ -172,10 +173,10 @@ impl Transfers {
         .bind(offset)
         .fetch_all(&self.pool)
         .await?;
-        let total: i64 = sqlx::query_scalar(&format!(
+        let total: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT COUNT(*) FROM stock_transfers t WHERE {clause} \
              AND ($3::text IS NULL OR t.status = $3)"
-        ))
+        )))
         .bind(filter.location_id)
         .bind(direction)
         .bind(filter.status.as_deref())
