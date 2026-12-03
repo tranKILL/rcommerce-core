@@ -130,6 +130,10 @@ totp-rs = { version = "6.0", features = ["otpauth"] }
 aes-gcm = "0.11"
 webauthn-rs = { version = "0.6.2", features = ["danger-allow-state-serialisation", "conditional-ui"] }
 
+[target.'cfg(unix)'.dependencies]
+# GeoIP download lock: opened without following links
+libc = "0.2"
+
 [dev-dependencies]
 tempfile = "3.8"
 

@@ -107,46 +107,88 @@ impl Locate for GeoIpFile {
     }
 }
 
+/// How far ahead of this server's clock a file may be dated and still count as
+/// recent: clocks set a little differently, such as a file server's
+const CLOCK_SKEW: Duration = Duration::from_secs(2 * 24 * 3600);
+
 /// Whether the file at `path` is missing or older than `days` days. A file dated
-/// in the future (by a clock set differently, such as a file server's) counts as
-/// recent, so it is not downloaded again at every check.
+/// ahead by up to [`CLOCK_SKEW`] counts as recent, so it is not downloaded again at
+/// every check; dated further ahead its date is wrong (a restored copy, a clock
+/// that was off), and it counts as old so that a download replaces it.
 pub fn is_older_than(path: &Path, days: u64) -> bool {
     let Ok(modified) = std::fs::metadata(path).and_then(|m| m.modified()) else {
         return true;
     };
-    SystemTime::now()
-        .duration_since(modified)
-        .is_ok_and(|age| age > Duration::from_secs(days * 24 * 3600))
+    match SystemTime::now().duration_since(modified) {
+        Ok(age) => age > Duration::from_secs(days * 24 * 3600),
+        Err(ahead) => ahead.duration() > CLOCK_SKEW,
+    }
 }
 
 /// A download of the database in progress: an operating-system lock on a
 /// `<file name>.lock` file beside it, so that processes sharing the file (stores
 /// served by other processes or servers) download it one at a time. The system
 /// releases the lock when its holder ends, even abruptly, so no lock outlives a
-/// download and no file date is trusted; the empty lock file itself stays.
+/// download and no file date is trusted; the empty lock file itself stays (only
+/// its owner may write it, and a link in its place is not followed).
 struct DownloadLock {
-    _file: std::fs::File,
+    _file: Option<File>,
 }
 
 impl DownloadLock {
-    /// The lock of the database at `path`; None while another process holds it
-    fn take(path: &Path) -> std::io::Result<Option<Self>> {
+    /// The lock of the database at `path`; None while another process holds it.
+    /// When it can't be taken for any other reason (no rights on the lock file, a
+    /// file system without locks, a lock service out of reach) the download goes
+    /// ahead unguarded, as a lone process's would: two at once are harmless (each
+    /// writes its own files and renames a checked one over the database), a
+    /// database never refreshed is not.
+    fn take(path: &Path) -> Option<Self> {
         let mut name = path.file_name().unwrap_or_default().to_os_string();
         name.push(".lock");
-        let file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path.with_file_name(name))?;
+        let lock = path.with_file_name(name);
+        let unguarded = |e: std::io::Error| {
+            tracing::warn!(
+                "GeoIP lock {} not taken ({}): downloading unguarded",
+                lock.display(),
+                e
+            );
+            Some(Self { _file: None })
+        };
+        let file = match open_lock(&lock) {
+            Ok(file) => file,
+            Err(e) => return unguarded(e),
+        };
         match file.try_lock() {
-            Ok(()) => Ok(Some(Self { _file: file })),
-            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
-            // a file system without locks: download as a lone process would
-            Err(std::fs::TryLockError::Error(e)) if e.kind() == std::io::ErrorKind::Unsupported => {
-                Ok(Some(Self { _file: file }))
-            }
-            Err(std::fs::TryLockError::Error(e)) => Err(e),
+            Ok(()) => Some(Self { _file: Some(file) }),
+            Err(std::fs::TryLockError::WouldBlock) => None,
+            Err(std::fs::TryLockError::Error(e)) => unguarded(e),
         }
+    }
+}
+
+/// The lock file at `lock`, made when missing (readable and writable by this
+/// process's user only), never through a link; read only when it belongs to
+/// another user who let others read it (a lock needs no more)
+fn open_lock(lock: &Path) -> std::io::Result<File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    match options.open(lock) {
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            let mut read = std::fs::OpenOptions::new();
+            read.read(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                read.custom_flags(libc::O_NOFOLLOW);
+            }
+            read.open(lock)
+        }
+        opened => opened,
     }
 }
 
@@ -162,14 +204,17 @@ pub enum Refresh {
 }
 
 /// [`download_dbip_lite`] when the file at `path` is missing or older than `days`
-/// days and no other process is downloading it
-pub async fn refresh_dbip_lite(path: &Path, days: u64) -> Result<Refresh> {
+/// days and no other process is downloading it. `wait_for_others` false
+/// downloads even then: a download gives up within minutes, so a lock held for an
+/// hour is held by something else, which must not keep the database old.
+pub async fn refresh_dbip_lite(path: &Path, days: u64, wait_for_others: bool) -> Result<Refresh> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         tokio::fs::create_dir_all(dir).await?;
     }
-    let Some(_lock) = DownloadLock::take(path)? else {
+    let lock = DownloadLock::take(path);
+    if lock.is_none() && wait_for_others {
         return Ok(Refresh::Busy);
-    };
+    }
     if !is_older_than(path, days) {
         return Ok(Refresh::Fresh);
     }
@@ -320,11 +365,11 @@ mod tests {
     fn processes_sharing_the_file_download_it_one_at_a_time() {
         let dir = scratch();
         let path = dir.join("city.mmdb");
-        let first = DownloadLock::take(&path).unwrap();
+        let first = DownloadLock::take(&path);
         assert!(first.is_some());
-        assert!(DownloadLock::take(&path).unwrap().is_none());
+        assert!(DownloadLock::take(&path).is_none());
         drop(first);
-        let again = DownloadLock::take(&path).unwrap();
+        let again = DownloadLock::take(&path);
         assert!(again.is_some(), "free once the first is done");
         drop(again);
         std::fs::remove_dir_all(&dir).unwrap();
@@ -336,7 +381,7 @@ mod tests {
         // a database whose name ends in .lock is never taken for its own lock
         let path = dir.join("geo.lock");
         std::fs::write(&path, b"database").unwrap();
-        let lock = DownloadLock::take(&path).unwrap();
+        let lock = DownloadLock::take(&path);
         assert!(lock.is_some());
         assert!(dir.join("geo.lock.lock").exists());
         drop(lock);
@@ -348,7 +393,7 @@ mod tests {
     fn a_held_lock_is_respected_whatever_its_file_date() {
         let dir = scratch();
         let path = dir.join("city.mmdb");
-        let held = DownloadLock::take(&path).unwrap();
+        let held = DownloadLock::take(&path);
         assert!(held.is_some());
         // as another server would see it, with its clock ahead or behind
         let lock = std::fs::File::options()
@@ -358,7 +403,7 @@ mod tests {
         let hour = Duration::from_secs(3600);
         for date in [SystemTime::now() + hour, SystemTime::now() - 24 * hour] {
             lock.set_modified(date).unwrap();
-            assert!(DownloadLock::take(&path).unwrap().is_none(), "{date:?}");
+            assert!(DownloadLock::take(&path).is_none(), "{date:?}");
         }
         drop(held);
         std::fs::remove_dir_all(&dir).unwrap();
@@ -369,19 +414,43 @@ mod tests {
         let dir = scratch();
         let path = dir.join("city.mmdb");
         std::fs::write(dir.join("city.mmdb.lock"), b"").unwrap();
-        assert!(DownloadLock::take(&path).unwrap().is_some());
+        assert!(DownloadLock::take(&path).is_some());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_lock_is_private_to_its_user_and_never_reached_through_a_link() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch();
+        let path = dir.join("city.mmdb");
+        let lock = DownloadLock::take(&path);
+        assert!(lock.is_some());
+        let mode = std::fs::metadata(dir.join("city.mmdb.lock"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+        drop(lock);
+        // a link planted in its place: not followed, the download goes ahead unguarded
+        std::fs::remove_file(dir.join("city.mmdb.lock")).unwrap();
+        std::os::unix::fs::symlink(dir.join("elsewhere"), dir.join("city.mmdb.lock")).unwrap();
+        assert!(DownloadLock::take(&path).is_some());
+        assert!(!dir.join("elsewhere").exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
-    fn a_database_dated_in_the_future_counts_as_recent() {
+    fn a_database_dated_a_little_ahead_counts_as_recent_far_ahead_as_old() {
         let dir = scratch();
         let path = dir.join("city.mmdb");
         assert!(is_older_than(&path, 32), "missing");
         let file = std::fs::File::create(&path).unwrap();
         let day = Duration::from_secs(24 * 3600);
         file.set_modified(SystemTime::now() + day).unwrap();
-        assert!(!is_older_than(&path, 32), "dated ahead");
+        assert!(!is_older_than(&path, 32), "a day ahead");
+        file.set_modified(SystemTime::now() + 30 * day).unwrap();
+        assert!(is_older_than(&path, 32), "a month ahead");
         file.set_modified(SystemTime::now() - 40 * day).unwrap();
         assert!(is_older_than(&path, 32), "40 days old");
         drop(file);

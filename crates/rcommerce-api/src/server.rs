@@ -1433,11 +1433,21 @@ fn spawn_geoip_refresh(file: Arc<rcommerce_core::services::geoip::GeoIpFile>, au
     use rcommerce_core::services::geoip::{self, Refresh};
     use std::time::Duration;
     tokio::spawn(async move {
+        // checks in a row that found another process downloading
+        let mut busy = 0u32;
         loop {
             let mut next = Duration::from_secs(24 * 3600);
             if auto_update && geoip::is_older_than(file.path(), 32) {
+                // after an hour of those, the lock is not a download's: go ahead
+                let wait_for_others = busy < 4;
+                let refreshed = geoip::refresh_dbip_lite(file.path(), 32, wait_for_others).await;
+                busy = if matches!(refreshed, Ok(Refresh::Busy)) {
+                    busy + 1
+                } else {
+                    0
+                };
                 // missing or old still: checked again soon, not in a day
-                next = match geoip::refresh_dbip_lite(file.path(), 32).await {
+                next = match refreshed {
                     Ok(Refresh::Downloaded(url)) => {
                         info!("GeoIP database downloaded from {}", url);
                         next

@@ -230,11 +230,16 @@ Places come from a local database file in the MaxMind format: DB-IP Lite City
   can reach `high` (the API warns at start in `act` mode).
 - `geoip_auto_update = true` (default): once a day the API checks the file, and
   downloads this month's DB-IP Lite City to `geoip_path` when the file is missing or
-  older than 32 days (a file dated in the future, by a clock set differently, counts
-  as recent). One process at a time downloads a file: it holds a system lock on a
-  `<file name>.lock` file beside it, which ends with the process however it stops,
-  so no file date is trusted. While another process downloads it the check comes
-  back after 15 minutes, after a failed download after an hour. Servers with a copy
+  older than 32 days (a file dated up to two days ahead, by a clock set
+  differently, counts as recent; further ahead, as old). One process at a time
+  downloads a file: it holds a system lock on a `<file name>.lock` file beside it
+  (readable and writable by its user only, never reached through a link), which
+  ends with the process however it stops, so no file date is trusted. While
+  another process holds it the check comes back after 15 minutes; after an hour of
+  that the lock is taken for something else's and the download goes ahead, as it
+  does when the lock can't be taken at all (no rights, no locks on the file
+  system): two downloads at once are harmless, a database never refreshed is not.
+  After a failed download the check comes back after an hour. Servers with a copy
   of their own each keep theirs current. The download is over HTTPS only
   and goes to disk as it comes (at most 256 MB), is unpacked from disk beside the
   file (at most 512 MB), checked, and renamed over it; the files left on the way are

@@ -299,8 +299,10 @@ pub(crate) async fn refresh_refused(
 
 /// End session `session` for its high-risk refresh `attempt`: recorded as refused
 /// (method `refresh`), the owner e-mailed and, for a staff member, the store's
-/// admins alerted (once in a while each). A session that could not be ended is
-/// still recorded as refused, but nobody is told it ended.
+/// admins alerted (once in a while each). The refresh used up the session's refresh
+/// token and gets no new one, so even when the session can't be ended at once (a
+/// database error, tried twice) it ends when its last access token expires, and
+/// the notices hold.
 async fn end_risky_session(
     state: &AppState,
     customer: &Customer,
@@ -311,15 +313,21 @@ async fn end_risky_session(
 ) {
     let pool = state.db.pool();
     let reason = RevokeReason::RiskyRefresh;
-    let revoked = auth_session::revoke(pool, customer.id, session, reason).await;
+    let mut revoked = auth_session::revoke(pool, customer.id, session, reason).await;
+    if revoked.is_err() {
+        revoked = auth_session::revoke(pool, customer.id, session, reason).await;
+    }
     let (method, outcome) = (Some("refresh"), Outcome::Refused);
     record(
         state, customer, client, attempt, assessment, method, outcome,
     )
     .await;
     if let Err(e) = revoked {
-        tracing::error!("Risky refresh of {}: session not ended: {}", customer.id, e);
-        return;
+        tracing::error!(
+            "Risky refresh of {}: session not ended at once, it ends with its access token: {}",
+            customer.id,
+            e
+        );
     }
     tracing::warn!(
         "Session of {} ended: high-risk refresh (risk {})",
