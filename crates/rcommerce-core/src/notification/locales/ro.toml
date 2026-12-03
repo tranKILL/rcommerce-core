@@ -449,6 +449,54 @@ Dacă nu ați fost dumneavoastră, cineva vă cunoaște parola: schimbați-o acu
 {{ company_name }}
 '''
 
+[session_ended]
+subject = "O sesiune a contului dumneavoastră a fost închisă"
+heading = "O sesiune a contului dumneavoastră a fost închisă"
+intro = "Bună ziua, {{ customer_name }}, o sesiune a contului dumneavoastră de la {{ company_name }} a fost folosită dintr-un loc sau de pe un dispozitiv care părea prea riscant, așa că a fost închisă."
+when = "Când"
+where = "Unde"
+device = "Browser sau aplicație"
+if_you = "Dacă ați fost dumneavoastră (în călătorie, într-o altă rețea), conectați-vă din nou."
+not_you = "Dacă nu ați fost dumneavoastră, este posibil ca cineva să vă fi copiat sesiunea de pe unul dintre dispozitive: deconectați-vă peste tot și schimbați-vă parola."
+button = "Vedeți conectările mele"
+text = '''
+Bună ziua, {{ customer_name }}, o sesiune a contului dumneavoastră de la {{ company_name }} a fost folosită dintr-un loc sau de pe un dispozitiv care părea prea riscant, așa că a fost închisă.
+
+Când: {{ when }}
+Unde: {{ place }} ({{ ip }})
+Browser sau aplicație: {{ device }}
+
+Dacă ați fost dumneavoastră (în călătorie, într-o altă rețea), conectați-vă din nou.
+
+Dacă nu ați fost dumneavoastră, este posibil ca cineva să vă fi copiat sesiunea de pe unul dintre dispozitive: deconectați-vă peste tot și schimbați-vă parola. {{ security_url }}
+
+{{ company_name }}
+'''
+
+[staff_session_ended]
+subject = "Sesiune de personal închisă: {{ staff_email }}"
+heading = "O sesiune a personalului a fost închisă"
+intro = "O sesiune a unui cont de personal de la {{ company_name }} a fost folosită dintr-un loc sau de pe un dispozitiv care părea prea riscant și a fost închisă."
+staff = "Membru al personalului"
+when = "Când"
+where = "Unde"
+device = "Browser sau aplicație"
+reasons = "Verificări declanșate"
+action = "Dacă nu a fost această persoană, este posibil ca sesiunea să-i fi fost copiată de pe unul dintre dispozitivele sale: închideți-i sesiunile și resetați-i parola în back office. Dacă a fost ea (în călătorie, într-o altă rețea), se poate conecta din nou."
+text = '''
+O sesiune a unui cont de personal de la {{ company_name }} a fost folosită dintr-un loc sau de pe un dispozitiv care părea prea riscant și a fost închisă.
+
+Membru al personalului: {{ staff_name }} <{{ staff_email }}>
+Când: {{ when }}
+Unde: {{ place }} ({{ ip }})
+Browser sau aplicație: {{ device }}
+Verificări declanșate: {{ reasons }}
+
+Dacă nu a fost această persoană, este posibil ca sesiunea să-i fi fost copiată de pe unul dintre dispozitivele sale: închideți-i sesiunile și resetați-i parola în back office. Dacă a fost ea (în călătorie, într-o altă rețea), se poate conecta din nou.
+
+{{ company_name }}
+'''
+
 [stock_alert]
 subject = "Din nou în stoc: {{ product_name }}"
 heading = "Din nou în stoc"

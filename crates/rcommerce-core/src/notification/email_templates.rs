@@ -431,7 +431,59 @@ impl EmailNotificationFactory {
         branding: &crate::config::BrandingConfig,
         locale: &str,
     ) -> Result<Notification> {
-        let template = NotificationTemplate::load_localized("staff_sign_in_refused_html", locale)?;
+        let template = "staff_sign_in_refused_html";
+        Self::staff_alert(
+            template,
+            recipient_email,
+            staff_name,
+            staff_email,
+            &[when, place, ip, device, reasons],
+            branding,
+            locale,
+        )
+    }
+
+    /// Tell the store's admins (`recipient_email`) that a session of a staff member
+    /// was ended because its refresh looked too risky: when, where, from which
+    /// browser, and the checks that fired (`reasons`)
+    #[allow(clippy::too_many_arguments)]
+    pub fn staff_session_ended(
+        recipient_email: &str,
+        staff_name: &str,
+        staff_email: &str,
+        when: &str,
+        place: &str,
+        ip: &str,
+        device: &str,
+        reasons: &str,
+        branding: &crate::config::BrandingConfig,
+        locale: &str,
+    ) -> Result<Notification> {
+        let template = "staff_session_ended_html";
+        Self::staff_alert(
+            template,
+            recipient_email,
+            staff_name,
+            staff_email,
+            &[when, place, ip, device, reasons],
+            branding,
+            locale,
+        )
+    }
+
+    /// The admins' alert `template` about a staff member; `about`: when, place,
+    /// address, browser and the checks that fired
+    fn staff_alert(
+        template: &str,
+        recipient_email: &str,
+        staff_name: &str,
+        staff_email: &str,
+        about: &[&str; 5],
+        branding: &crate::config::BrandingConfig,
+        locale: &str,
+    ) -> Result<Notification> {
+        let [when, place, ip, device, reasons] = *about;
+        let template = NotificationTemplate::load_localized(template, locale)?;
         let mut vars = TemplateVariables::new();
         vars.insert("staff_name", staff_name);
         vars.insert("staff_email", staff_email);
@@ -461,7 +513,57 @@ impl EmailNotificationFactory {
         branding: &crate::config::BrandingConfig,
         locale: &str,
     ) -> Result<Notification> {
-        let template = NotificationTemplate::load_localized("sign_in_blocked_html", locale)?;
+        let about = [when, place, ip, device, security_url];
+        let template = "sign_in_blocked_html";
+        Self::blocked_notice(
+            template,
+            recipient_email,
+            customer_name,
+            &about,
+            branding,
+            locale,
+        )
+    }
+
+    /// Tell an account's owner that a session of theirs was ended because its
+    /// refresh looked too risky (when, where, which browser): if it wasn't them,
+    /// they sign out everywhere and change the password (`security_url`)
+    #[allow(clippy::too_many_arguments)]
+    pub fn session_ended(
+        recipient_email: &str,
+        customer_name: &str,
+        when: &str,
+        place: &str,
+        ip: &str,
+        device: &str,
+        security_url: &str,
+        branding: &crate::config::BrandingConfig,
+        locale: &str,
+    ) -> Result<Notification> {
+        let about = [when, place, ip, device, security_url];
+        let template = "session_ended_html";
+        Self::blocked_notice(
+            template,
+            recipient_email,
+            customer_name,
+            &about,
+            branding,
+            locale,
+        )
+    }
+
+    /// The owner's notice `template`; `about`: when, place, address, browser and
+    /// the security page's address
+    fn blocked_notice(
+        template: &str,
+        recipient_email: &str,
+        customer_name: &str,
+        about: &[&str; 5],
+        branding: &crate::config::BrandingConfig,
+        locale: &str,
+    ) -> Result<Notification> {
+        let [when, place, ip, device, security_url] = *about;
+        let template = NotificationTemplate::load_localized(template, locale)?;
         let mut vars = TemplateVariables::new();
         vars.insert("customer_name", customer_name);
         vars.insert("when", when);

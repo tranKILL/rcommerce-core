@@ -449,6 +449,54 @@ Si ce n'était pas vous, quelqu'un connaît votre mot de passe : changez-le dès
 {{ company_name }}
 '''
 
+[session_ended]
+subject = "Une session de votre compte a été fermée"
+heading = "Une session de votre compte a été fermée"
+intro = "Bonjour {{ customer_name }}, une session de votre compte chez {{ company_name }} a été utilisée depuis un lieu ou un appareil jugé trop risqué : elle a été fermée."
+when = "Quand"
+where = "Où"
+device = "Navigateur ou application"
+if_you = "Si c'était vous (en voyage, sur un autre réseau), reconnectez-vous."
+not_you = "Si ce n'était pas vous, quelqu'un a peut-être copié votre session depuis l'un de vos appareils : déconnectez-vous partout et changez votre mot de passe."
+button = "Voir mes connexions"
+text = '''
+Bonjour {{ customer_name }}, une session de votre compte chez {{ company_name }} a été utilisée depuis un lieu ou un appareil jugé trop risqué : elle a été fermée.
+
+Quand: {{ when }}
+Où: {{ place }} ({{ ip }})
+Navigateur ou application: {{ device }}
+
+Si c'était vous (en voyage, sur un autre réseau), reconnectez-vous.
+
+Si ce n'était pas vous, quelqu'un a peut-être copié votre session depuis l'un de vos appareils : déconnectez-vous partout et changez votre mot de passe. {{ security_url }}
+
+{{ company_name }}
+'''
+
+[staff_session_ended]
+subject = "Session d'un membre du personnel fermée : {{ staff_email }}"
+heading = "Une session du personnel a été fermée"
+intro = "Une session d'un compte du personnel chez {{ company_name }} a été utilisée depuis un lieu ou un appareil jugé trop risqué, et a été fermée."
+staff = "Membre du personnel"
+when = "Quand"
+where = "Où"
+device = "Navigateur ou application"
+reasons = "Contrôles déclenchés"
+action = "Si ce n'était pas cette personne, sa session a peut-être été copiée depuis l'un de ses appareils : mettez fin à ses sessions et réinitialisez son mot de passe dans le back-office. Si c'était bien elle (en voyage, sur un autre réseau), elle peut se reconnecter."
+text = '''
+Une session d'un compte du personnel chez {{ company_name }} a été utilisée depuis un lieu ou un appareil jugé trop risqué, et a été fermée.
+
+Membre du personnel: {{ staff_name }} <{{ staff_email }}>
+Quand: {{ when }}
+Où: {{ place }} ({{ ip }})
+Navigateur ou application: {{ device }}
+Contrôles déclenchés: {{ reasons }}
+
+Si ce n'était pas cette personne, sa session a peut-être été copiée depuis l'un de ses appareils : mettez fin à ses sessions et réinitialisez son mot de passe dans le back-office. Si c'était bien elle (en voyage, sur un autre réseau), elle peut se reconnecter.
+
+{{ company_name }}
+'''
+
 [stock_alert]
 subject = "De retour en stock : {{ product_name }}"
 heading = "De retour en stock"

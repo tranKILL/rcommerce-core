@@ -449,6 +449,54 @@ Se non sei stato tu, qualcuno conosce la tua password: cambiala subito. {{ secur
 {{ company_name }}
 '''
 
+[session_ended]
+subject = "Una sessione del tuo account è stata chiusa"
+heading = "Una sessione del tuo account è stata chiusa"
+intro = "Ciao {{ customer_name }}, una sessione del tuo account su {{ company_name }} è stata usata da un luogo o un dispositivo che sembrava troppo rischioso, quindi è stata chiusa."
+when = "Quando"
+where = "Dove"
+device = "Browser o app"
+if_you = "Se sei stato tu (in viaggio, su un'altra rete), accedi di nuovo."
+not_you = "Se non sei stato tu, qualcuno potrebbe aver copiato la tua sessione da uno dei tuoi dispositivi: esci ovunque e cambia la password."
+button = "Vedi i miei accessi"
+text = '''
+Ciao {{ customer_name }}, una sessione del tuo account su {{ company_name }} è stata usata da un luogo o un dispositivo che sembrava troppo rischioso, quindi è stata chiusa.
+
+Quando: {{ when }}
+Dove: {{ place }} ({{ ip }})
+Browser o app: {{ device }}
+
+Se sei stato tu (in viaggio, su un'altra rete), accedi di nuovo.
+
+Se non sei stato tu, qualcuno potrebbe aver copiato la tua sessione da uno dei tuoi dispositivi: esci ovunque e cambia la password. {{ security_url }}
+
+{{ company_name }}
+'''
+
+[staff_session_ended]
+subject = "Sessione del personale chiusa: {{ staff_email }}"
+heading = "Una sessione del personale è stata chiusa"
+intro = "Una sessione di un account del personale su {{ company_name }} è stata usata da un luogo o un dispositivo che sembrava troppo rischioso ed è stata chiusa."
+staff = "Membro del personale"
+when = "Quando"
+where = "Dove"
+device = "Browser o app"
+reasons = "Controlli scattati"
+action = "Se non era questa persona, la sua sessione potrebbe essere stata copiata da uno dei suoi dispositivi: chiudi le sue sessioni e reimposta la sua password nel back office. Se era lei (in viaggio, su un'altra rete), può accedere di nuovo."
+text = '''
+Una sessione di un account del personale su {{ company_name }} è stata usata da un luogo o un dispositivo che sembrava troppo rischioso ed è stata chiusa.
+
+Membro del personale: {{ staff_name }} <{{ staff_email }}>
+Quando: {{ when }}
+Dove: {{ place }} ({{ ip }})
+Browser o app: {{ device }}
+Controlli scattati: {{ reasons }}
+
+Se non era questa persona, la sua sessione potrebbe essere stata copiata da uno dei suoi dispositivi: chiudi le sue sessioni e reimposta la sua password nel back office. Se era lei (in viaggio, su un'altra rete), può accedere di nuovo.
+
+{{ company_name }}
+'''
+
 [stock_alert]
 subject = "Di nuovo disponibile: {{ product_name }}"
 heading = "Di nuovo disponibile"

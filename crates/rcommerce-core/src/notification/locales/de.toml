@@ -449,6 +449,54 @@ Wenn Sie das nicht waren, kennt jemand Ihr Passwort: Ändern Sie es jetzt. {{ se
 {{ company_name }}
 '''
 
+[session_ended]
+subject = "Eine Sitzung Ihres Kontos wurde beendet"
+heading = "Eine Sitzung Ihres Kontos wurde beendet"
+intro = "Hallo {{ customer_name }}, eine Sitzung Ihres Kontos bei {{ company_name }} wurde von einem Ort oder Gerät aus genutzt, das zu riskant wirkte, und wurde daher beendet."
+when = "Wann"
+where = "Wo"
+device = "Browser oder App"
+if_you = "Wenn Sie das waren (auf Reisen, in einem anderen Netzwerk), melden Sie sich erneut an."
+not_you = "Wenn Sie das nicht waren, hat jemand möglicherweise Ihre Sitzung von einem Ihrer Geräte kopiert: Melden Sie sich überall ab und ändern Sie Ihr Passwort."
+button = "Meine Anmeldungen ansehen"
+text = '''
+Hallo {{ customer_name }}, eine Sitzung Ihres Kontos bei {{ company_name }} wurde von einem Ort oder Gerät aus genutzt, das zu riskant wirkte, und wurde daher beendet.
+
+Wann: {{ when }}
+Wo: {{ place }} ({{ ip }})
+Browser oder App: {{ device }}
+
+Wenn Sie das waren (auf Reisen, in einem anderen Netzwerk), melden Sie sich erneut an.
+
+Wenn Sie das nicht waren, hat jemand möglicherweise Ihre Sitzung von einem Ihrer Geräte kopiert: Melden Sie sich überall ab und ändern Sie Ihr Passwort. {{ security_url }}
+
+{{ company_name }}
+'''
+
+[staff_session_ended]
+subject = "Sitzung eines Mitarbeiters beendet: {{ staff_email }}"
+heading = "Eine Mitarbeiter-Sitzung wurde beendet"
+intro = "Eine Sitzung eines Mitarbeiterkontos bei {{ company_name }} wurde von einem Ort oder Gerät aus genutzt, das zu riskant wirkte, und wurde beendet."
+staff = "Mitarbeiter"
+when = "Wann"
+where = "Wo"
+device = "Browser oder App"
+reasons = "Ausgelöste Prüfungen"
+action = "War es nicht diese Person, wurde ihre Sitzung möglicherweise von einem ihrer Geräte kopiert: Beenden Sie ihre Sitzungen und setzen Sie ihr Passwort im Backoffice zurück. War sie es (auf Reisen, in einem anderen Netzwerk), kann sie sich erneut anmelden."
+text = '''
+Eine Sitzung eines Mitarbeiterkontos bei {{ company_name }} wurde von einem Ort oder Gerät aus genutzt, das zu riskant wirkte, und wurde beendet.
+
+Mitarbeiter: {{ staff_name }} <{{ staff_email }}>
+Wann: {{ when }}
+Wo: {{ place }} ({{ ip }})
+Browser oder App: {{ device }}
+Ausgelöste Prüfungen: {{ reasons }}
+
+War es nicht diese Person, wurde ihre Sitzung möglicherweise von einem ihrer Geräte kopiert: Beenden Sie ihre Sitzungen und setzen Sie ihr Passwort im Backoffice zurück. War sie es (auf Reisen, in einem anderen Netzwerk), kann sie sich erneut anmelden.
+
+{{ company_name }}
+'''
+
 [stock_alert]
 subject = "Wieder vorrätig: {{ product_name }}"
 heading = "Wieder vorrätig"

@@ -107,16 +107,101 @@ impl Locate for GeoIpFile {
     }
 }
 
+/// How long ago the file at `path` was modified: None when it is missing, or
+/// modified in the future (a clock set differently)
+fn age(path: &Path) -> Option<Duration> {
+    let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok()?;
+    SystemTime::now().duration_since(modified).ok()
+}
+
 /// Whether the file at `path` is missing or older than `days` days
 pub fn is_older_than(path: &Path, days: u64) -> bool {
-    let age = std::fs::metadata(path)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|modified| SystemTime::now().duration_since(modified).ok());
-    match age {
+    match age(path) {
         Some(age) => age > Duration::from_secs(days * 24 * 3600),
         None => true,
     }
+}
+
+/// How long a download may hold its lock before it counts as left by a process
+/// that stopped (a download gives up after 10 minutes)
+const LOCK_STALE: Duration = Duration::from_secs(3600);
+
+/// A download of the database in progress, marked by a `<file name>.lock` file
+/// beside it, so that processes sharing the file (stores served by other processes
+/// or servers) download it one at a time; removed when dropped. A mark at least
+/// `stale_after` old, or dated in the future, was left by a process that stopped
+/// (or by a clock set differently), and is taken over: two processes taking over
+/// one at the same moment may both download, harmlessly (each writes its own files
+/// and renames one over the database).
+struct DownloadLock(PathBuf);
+
+/// How long ago the lock file at `lock` was made (the link itself, if it is one):
+/// None when it is missing or dated in the future
+fn lock_age(lock: &Path) -> Option<Duration> {
+    let made = std::fs::symlink_metadata(lock)
+        .and_then(|m| m.modified())
+        .ok()?;
+    SystemTime::now().duration_since(made).ok()
+}
+
+impl DownloadLock {
+    /// The lock of the database at `path`; None while another process holds it
+    fn take(path: &Path, stale_after: Duration) -> std::io::Result<Option<Self>> {
+        let mut name = path.file_name().unwrap_or_default().to_os_string();
+        name.push(".lock");
+        let lock = path.with_file_name(name);
+        for _ in 0..2 {
+            let created = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&lock);
+            match created {
+                Ok(_) => return Ok(Some(Self(lock))),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    // gone meanwhile (the retry takes it), stale or dated ahead
+                    let held = lock_age(&lock).is_some_and(|age| age < stale_after);
+                    if held {
+                        return Ok(None);
+                    }
+                    let _ = std::fs::remove_file(&lock);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(None)
+    }
+}
+
+impl Drop for DownloadLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// What [`refresh_dbip_lite`] did
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refresh {
+    /// Downloaded, from this address
+    Downloaded(String),
+    /// Nothing to do: the file is recent (another process may just have got it)
+    Fresh,
+    /// Another process is downloading it
+    Busy,
+}
+
+/// [`download_dbip_lite`] when the file at `path` is missing or older than `days`
+/// days and no other process is downloading it
+pub async fn refresh_dbip_lite(path: &Path, days: u64) -> Result<Refresh> {
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        tokio::fs::create_dir_all(dir).await?;
+    }
+    let Some(_lock) = DownloadLock::take(path, LOCK_STALE)? else {
+        return Ok(Refresh::Busy);
+    };
+    if !is_older_than(path, days) {
+        return Ok(Refresh::Fresh);
+    }
+    download_dbip_lite(path).await.map(Refresh::Downloaded)
 }
 
 /// The DB-IP Lite City database of a month
@@ -256,6 +341,48 @@ mod tests {
             let left: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
             assert!(left.is_empty(), "{left:?}");
         }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn processes_sharing_the_file_download_it_one_at_a_time() {
+        let dir = scratch();
+        let path = dir.join("city.mmdb");
+        let first = DownloadLock::take(&path, LOCK_STALE).unwrap();
+        assert!(first.is_some());
+        assert!(DownloadLock::take(&path, LOCK_STALE).unwrap().is_none());
+        drop(first);
+        let again = DownloadLock::take(&path, LOCK_STALE).unwrap();
+        assert!(again.is_some(), "free once the first is done");
+        drop(again);
+        let left: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
+        assert!(left.is_empty(), "{left:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_lock_is_named_after_the_whole_file_name() {
+        let dir = scratch();
+        // a database whose name ends in .lock is never taken for its own lock
+        let path = dir.join("geo.lock");
+        std::fs::write(&path, b"database").unwrap();
+        let lock = DownloadLock::take(&path, LOCK_STALE).unwrap();
+        assert!(lock.is_some());
+        assert!(dir.join("geo.lock.lock").exists());
+        drop(lock);
+        assert_eq!(std::fs::read(&path).unwrap(), b"database");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_lock_left_by_a_process_that_stopped_is_taken_over() {
+        let dir = scratch();
+        let path = dir.join("city.mmdb");
+        std::mem::forget(DownloadLock::take(&path, LOCK_STALE).unwrap());
+        assert!(DownloadLock::take(&path, LOCK_STALE).unwrap().is_none());
+        let taken = DownloadLock::take(&path, Duration::ZERO).unwrap();
+        assert!(taken.is_some(), "stale at once");
+        drop(taken);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -10749,6 +10749,50 @@ async fn test_wrong_passwords_are_recorded_and_count_against_the_next_sign_in() 
     app.cleanup().await.ok();
 }
 
+/// Wrong passwords spread over many networks count against a sign-in from a device
+/// and a network the account never used (whoever guessed may have it right), never
+/// against the owner's own device
+#[tokio::test]
+#[ignore = "Requires PostgreSQL database with proper permissions"]
+async fn test_wrong_passwords_from_many_networks_count_against_an_unfamiliar_sign_in() {
+    let app = risk_app().await;
+    let (customer, password) = app.create_test_customer().await.unwrap();
+    let email = customer.email.as_str();
+    let (_, first) = login_from(&app, email, &password, "203.0.113.7", None).await;
+    let token = first["device_token"].as_str().unwrap().to_string();
+    for ip in ["192.0.2.50", "198.51.100.20", "100.64.0.9"] {
+        let (status, _) = login_from(&app, email, "wrong-password", ip, None).await;
+        assert_eq!(status, 401);
+    }
+    // they are recorded in the background
+    sleep(Duration::from_millis(300)).await;
+
+    // the owner's device, from a network new to the account
+    let (status, body) = login_from(&app, email, &password, "172.16.5.5", Some(&token)).await;
+    assert_eq!(status, 200, "{body}");
+    // no device token, from yet another network
+    let (status, body) = login_from(&app, email, &password, "10.20.30.40", None).await;
+    assert_eq!(status, 200, "{body}");
+    let access = body["access_token"].as_str().unwrap();
+
+    let (_, list) = get_authed(&app, "/customers/me/security/sign-ins", access).await;
+    let flags = |i: usize| -> Vec<String> {
+        list["sign_ins"][i]["flags"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["check"].as_str().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(
+        flags(0),
+        ["new_device", "new_ip", "failures_elsewhere"],
+        "{list}"
+    );
+    assert_eq!(flags(1), ["new_ip"], "{list}");
+    app.cleanup().await.ok();
+}
+
 /// A risky sign-in is e-mailed to the owner with a "This wasn't me" link: it ends
 /// every session, the password must be reset, and it works once
 #[tokio::test]
@@ -11931,11 +11975,12 @@ async fn test_a_refresh_renews_a_valid_device_token() {
 }
 
 /// Refreshing a session is scored like a sign-in: a high-risk refresh ends the
-/// session and is recorded as refused; a medium one goes on
+/// session, is recorded as refused and the owner is told; a medium one goes on
 #[tokio::test]
 #[ignore = "Requires PostgreSQL database with proper permissions"]
 async fn test_a_high_risk_refresh_ends_the_session() {
-    let app = risk_app().await;
+    let outbox = std::env::temp_dir().join(format!("rc-mail-{}", Uuid::new_v4()));
+    let app = risk_app_with(Some(&outbox)).await;
     let (customer, password) = app.create_test_customer().await.unwrap();
     let email = customer.email.as_str();
     let (_, home) = login_from(&app, email, &password, "203.0.113.7", None).await;
@@ -11978,5 +12023,51 @@ async fn test_a_high_risk_refresh_ends_the_session() {
             "high".to_string()
         )
     );
+    let notice = wait_for_subject(&outbox, email, "A session of your account was ended").await;
+    assert!(notice.contains("New York"), "{notice}");
+    assert!(!notice.contains("staff account"), "{notice}");
+    assert!(
+        mails_to(&outbox, TEST_ADMIN_EMAIL).is_empty(),
+        "customers: no alert"
+    );
+    let _ = std::fs::remove_dir_all(&outbox);
+    app.cleanup().await.ok();
+}
+
+/// A staff member's session ended for its high-risk refresh: the store's admins are
+/// alerted and the owner told, once each however many times it happens
+#[tokio::test]
+#[ignore = "Requires PostgreSQL database with proper permissions"]
+async fn test_a_high_risk_staff_refresh_alerts_the_admins() {
+    let outbox = std::env::temp_dir().join(format!("rc-mail-{}", Uuid::new_v4()));
+    let app = risk_app_with(Some(&outbox)).await;
+    let (staff, password) = app.create_test_customer().await.unwrap();
+    sqlx::query("UPDATE customers SET role = 'manager' WHERE id = $1")
+        .bind(staff.id)
+        .execute(&app.db_pool)
+        .await
+        .unwrap();
+    let email = staff.email.as_str();
+    for _ in 0..2 {
+        let (status, home) = login_from(&app, email, &password, "203.0.113.7", None).await;
+        assert_eq!(status, 200, "{home}");
+        let device = home["device_token"].as_str().unwrap().to_string();
+        let body = serde_json::json!({ "refresh_token": home["refresh_token"] });
+        let (status, far) =
+            post_from(&app, "/auth/refresh", "192.0.2.50", Some(&device), body).await;
+        assert_eq!(status, 401, "{far}");
+    }
+
+    let subject = format!("Staff session ended: {email}");
+    let alert = wait_for_subject(&outbox, TEST_ADMIN_EMAIL, &subject).await;
+    assert!(alert.contains(email), "{alert}");
+    assert!(alert.contains("New York"), "{alert}");
+    assert!(alert.contains("impossible_travel"), "{alert}");
+    let notice = wait_for_subject(&outbox, email, "A session of your account was ended").await;
+    assert!(notice.contains("New York"), "{notice}");
+    sleep(Duration::from_millis(500)).await;
+    assert_eq!(mails_to(&outbox, TEST_ADMIN_EMAIL).len(), 1, "one alert");
+    assert_eq!(mails_to(&outbox, email).len(), 1, "one notice");
+    let _ = std::fs::remove_dir_all(&outbox);
     app.cleanup().await.ok();
 }

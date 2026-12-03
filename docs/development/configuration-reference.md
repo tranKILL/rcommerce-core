@@ -476,7 +476,9 @@ country_not_allowed = 40
 allowed_countries = []       # ISO codes, e.g. ["BE", "NL", "FR"]; empty = any country
 countries_in_an_hour = 40
 countries_per_hour = 3
-failures_before = 20         # failed attempts in the 15 minutes before (same network or device)
+failures_before = 20         # failed attempts in the 15 minutes before, same network or device
+failures_elsewhere = 20      # the same from anywhere, for a device and network new to the
+                             # account; raises a sign-in to medium at most
 failures_count = 3
 recovery_code = 20
 

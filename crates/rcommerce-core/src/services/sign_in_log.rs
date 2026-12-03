@@ -13,7 +13,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use uuid::Uuid;
 
 use crate::services::sign_in_risk::{
-    canonical_ip, Assessment, Attempt, Place, FAILURE_WINDOW_MINUTES,
+    canonical_ip, unfamiliar, Assessment, Attempt, Place, FAILURE_WINDOW_MINUTES,
 };
 use crate::Result;
 
@@ -70,9 +70,11 @@ pub struct Entry<'a> {
 /// sign-ins of the last [`KEPT_DAYS`] days, but none disowned ("This wasn't me") nor
 /// any from a disowned sign-in's device, and its failed attempts of the last
 /// [`FAILURE_WINDOW_MINUTES`] (read apart, so many failures never push the sign-ins
-/// out), only those from `near`'s network or device. An account older than a day
-/// without a sign-in on record (dormant, or from before the log) gets one earlier
-/// sign-in of which nothing is known, so it is not taken for a first sign-in.
+/// out), only those from `near`'s network or device unless `near` is [`unfamiliar`]
+/// (then they all count, in `failures_elsewhere`).
+/// An account older than a day without a sign-in on record (dormant, or from before
+/// the log) gets one earlier sign-in of which nothing is known, so it is not taken
+/// for a first sign-in.
 pub async fn history(pool: &PgPool, customer_id: Uuid, near: &Attempt) -> Result<Vec<Attempt>> {
     let sql = format!(
         "SELECT {ATTEMPT_COLUMNS} FROM sign_in_attempts \
@@ -93,13 +95,14 @@ pub async fn history(pool: &PgPool, customer_id: Uuid, near: &Attempt) -> Result
     if history.is_empty() {
         history.extend(forgotten_sign_in(pool, customer_id).await?);
     }
-    // only the failures of `near`'s network or device count: read just those, so
-    // many failures from elsewhere can't push them out of the rows read
+    // the failures of `near`'s network or device count, or all of them when it is
+    // unfamiliar: read just those, so many failures from elsewhere can't push them
+    // out of the rows read
     let sql = format!(
         "SELECT {ATTEMPT_COLUMNS} FROM sign_in_attempts \
          WHERE customer_id = $1 AND result <> 'succeeded' \
            AND at > NOW() - make_interval(mins => $2) \
-           AND (device_id = $4 OR ip::inet <<= $5::cidr) \
+           AND ($6 OR device_id = $4 OR ip::inet <<= $5::cidr) \
          ORDER BY at DESC LIMIT $3"
     );
     let failures = sqlx::query(&sql)
@@ -108,6 +111,7 @@ pub async fn history(pool: &PgPool, customer_id: Uuid, near: &Attempt) -> Result
         .bind(RECENT_FAILURES)
         .bind(near.device)
         .bind(network_cidr(near.ip))
+        .bind(unfamiliar(&history, near))
         .fetch_all(pool)
         .await?;
     history.extend(failures.iter().map(attempt_of));

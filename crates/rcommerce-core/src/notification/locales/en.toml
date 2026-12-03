@@ -450,6 +450,54 @@ If it wasn't you, someone knows your password: change it now. {{ security_url }}
 {{ company_name }}
 '''
 
+[session_ended]
+subject = "A session of your account was ended"
+heading = "A session of your account was ended"
+intro = "Hi {{ customer_name }}, a session of your account at {{ company_name }} was used from a place or device that looked too risky, so it was ended."
+when = "When"
+where = "Where"
+device = "Browser or app"
+if_you = "If it was you (travelling, another network), sign in again."
+not_you = "If it wasn't you, someone may have copied your session from one of your devices: sign out everywhere and change your password."
+button = "Review my sign-ins"
+text = '''
+Hi {{ customer_name }}, a session of your account at {{ company_name }} was used from a place or device that looked too risky, so it was ended.
+
+When: {{ when }}
+Where: {{ place }} ({{ ip }})
+Browser or app: {{ device }}
+
+If it was you (travelling, another network), sign in again.
+
+If it wasn't you, someone may have copied your session from one of your devices: sign out everywhere and change your password. {{ security_url }}
+
+{{ company_name }}
+'''
+
+[staff_session_ended]
+subject = "Staff session ended: {{ staff_email }}"
+heading = "A staff session was ended"
+intro = "A session of a staff account at {{ company_name }} was used from a place or device that looked too risky, and was ended."
+staff = "Staff member"
+when = "When"
+where = "Where"
+device = "Browser or app"
+reasons = "Checks that fired"
+action = "If it was not them, their session may have been copied from one of their devices: end their sessions and reset their password in the back office. If it was them (travelling, another network), they can sign in again."
+text = '''
+A session of a staff account at {{ company_name }} was used from a place or device that looked too risky, and was ended.
+
+Staff member: {{ staff_name }} <{{ staff_email }}>
+When: {{ when }}
+Where: {{ place }} ({{ ip }})
+Browser or app: {{ device }}
+Checks that fired: {{ reasons }}
+
+If it was not them, their session may have been copied from one of their devices: end their sessions and reset their password in the back office. If it was them (travelling, another network), they can sign in again.
+
+{{ company_name }}
+'''
+
 [stock_alert]
 subject = "Back in stock: {{ product_name }}"
 heading = "Back in stock"

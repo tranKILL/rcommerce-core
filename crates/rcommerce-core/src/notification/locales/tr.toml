@@ -449,6 +449,54 @@ Siz değilseniz şifrenizi başka biri biliyor: hemen değiştirin. {{ security_
 {{ company_name }}
 '''
 
+[session_ended]
+subject = "Hesabınızın bir oturumu kapatıldı"
+heading = "Hesabınızın bir oturumu kapatıldı"
+intro = "Merhaba {{ customer_name }}, {{ company_name }} hesabınızın bir oturumu fazla riskli görünen bir yerden veya cihazdan kullanıldığı için kapatıldı."
+when = "Ne zaman"
+where = "Nerede"
+device = "Tarayıcı veya uygulama"
+if_you = "Bu sizseniz (seyahatte, başka bir ağda) yeniden giriş yapın."
+not_you = "Siz değilseniz biri oturumunuzu cihazlarınızdan birinden kopyalamış olabilir: her yerden çıkış yapın ve şifrenizi değiştirin."
+button = "Girişlerimi gör"
+text = '''
+Merhaba {{ customer_name }}, {{ company_name }} hesabınızın bir oturumu fazla riskli görünen bir yerden veya cihazdan kullanıldığı için kapatıldı.
+
+Ne zaman: {{ when }}
+Nerede: {{ place }} ({{ ip }})
+Tarayıcı veya uygulama: {{ device }}
+
+Bu sizseniz (seyahatte, başka bir ağda) yeniden giriş yapın.
+
+Siz değilseniz biri oturumunuzu cihazlarınızdan birinden kopyalamış olabilir: her yerden çıkış yapın ve şifrenizi değiştirin. {{ security_url }}
+
+{{ company_name }}
+'''
+
+[staff_session_ended]
+subject = "Personel oturumu kapatıldı: {{ staff_email }}"
+heading = "Bir personel oturumu kapatıldı"
+intro = "{{ company_name }} bünyesindeki bir personel hesabının oturumu fazla riskli görünen bir yerden veya cihazdan kullanıldığı için kapatıldı."
+staff = "Personel"
+when = "Ne zaman"
+where = "Nerede"
+device = "Tarayıcı veya uygulama"
+reasons = "Tetiklenen kontroller"
+action = "Bu kişi değilse oturumu cihazlarından birinden kopyalanmış olabilir: yönetim panelinden oturumlarını kapatın ve şifresini sıfırlayın. Bu kişiyse (seyahatte, başka bir ağda) yeniden giriş yapabilir."
+text = '''
+{{ company_name }} bünyesindeki bir personel hesabının oturumu fazla riskli görünen bir yerden veya cihazdan kullanıldığı için kapatıldı.
+
+Personel: {{ staff_name }} <{{ staff_email }}>
+Ne zaman: {{ when }}
+Nerede: {{ place }} ({{ ip }})
+Tarayıcı veya uygulama: {{ device }}
+Tetiklenen kontroller: {{ reasons }}
+
+Bu kişi değilse oturumu cihazlarından birinden kopyalanmış olabilir: yönetim panelinden oturumlarını kapatın ve şifresini sıfırlayın. Bu kişiyse (seyahatte, başka bir ağda) yeniden giriş yapabilir.
+
+{{ company_name }}
+'''
+
 [stock_alert]
 subject = "Yeniden stokta: {{ product_name }}"
 heading = "Yeniden stokta"

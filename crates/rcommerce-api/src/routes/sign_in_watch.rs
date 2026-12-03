@@ -18,9 +18,9 @@ use crate::middleware::{ClientIp, JwtAuth};
 use crate::routes::email_helpers::spawn_send;
 use crate::routes::security_notice;
 use crate::state::AppState;
-use rcommerce_core::config::SuspiciousLoginMode;
+use rcommerce_core::config::{BrandingConfig, SuspiciousLoginMode};
 use rcommerce_core::models::Customer;
-use rcommerce_core::notification::{i18n, EmailNotificationFactory};
+use rcommerce_core::notification::{i18n, EmailNotificationFactory, Notification};
 use rcommerce_core::services::auth_session::{self, RevokeReason};
 use rcommerce_core::services::sign_in_log::{self, CodeSlot, Entry, Outcome};
 use rcommerce_core::services::sign_in_risk::{Assessment, Assessor, Attempt, Level, Place};
@@ -260,10 +260,9 @@ pub(crate) async fn policy_assessment(
 }
 
 /// Score the refresh of session `session` like a sign-in. A high-risk one, in
-/// `act` mode, ends the session and is recorded as refused (method `refresh`):
-/// true then. Refreshes are not recorded otherwise (they are no sign-ins: their
-/// addresses don't become the account's known ones); `monitor` mode only logs, in
-/// the background.
+/// `act` mode, ends the session (see [`end_risky_session`]): true then. Refreshes
+/// are not recorded otherwise (they are no sign-ins: their addresses don't become
+/// the account's known ones); `monitor` mode only logs, in the background.
 pub(crate) async fn refresh_refused(
     state: &AppState,
     customer: &Customer,
@@ -294,21 +293,29 @@ pub(crate) async fn refresh_refused(
     if assessment.level < Level::High {
         return false;
     }
+    end_risky_session(state, customer, client, session, &attempt, &assessment).await;
+    true
+}
+
+/// End session `session` for its high-risk refresh `attempt`: recorded as refused
+/// (method `refresh`), the owner e-mailed and, for a staff member, the store's
+/// admins alerted (once in a while each)
+async fn end_risky_session(
+    state: &AppState,
+    customer: &Customer,
+    client: &Client,
+    session: Uuid,
+    attempt: &Attempt,
+    assessment: &Assessment,
+) {
     let pool = state.db.pool();
     let reason = RevokeReason::RiskyRefresh;
     if let Err(e) = auth_session::revoke(pool, customer.id, session, reason).await {
         tracing::error!("Risky refresh of {}: session not ended: {}", customer.id, e);
     }
-    let outcome = Outcome::Refused;
-    let method = Some("refresh");
+    let (method, outcome) = (Some("refresh"), Outcome::Refused);
     record(
-        state,
-        customer,
-        client,
-        &attempt,
-        &assessment,
-        method,
-        outcome,
+        state, customer, client, attempt, assessment, method, outcome,
     )
     .await;
     tracing::warn!(
@@ -316,7 +323,30 @@ pub(crate) async fn refresh_refused(
         customer.id,
         assessment.score
     );
-    true
+    // unknown (database error): alerted, at worst one e-mail too many
+    let staff = two_factor::is_staff(pool, customer.id, &customer.role)
+        .await
+        .unwrap_or(true);
+    if staff && security_notice::first_in_a_while(customer.id, "staff_session_ended") {
+        alert_admins(
+            state,
+            customer,
+            client,
+            attempt,
+            assessment,
+            Refused::Refresh,
+        );
+    }
+    tell_owner_blocked(state, customer, client, Refused::Refresh);
+}
+
+/// What was refused for its risk
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Refused {
+    /// A staff sign-in, although the password was right
+    SignIn,
+    /// A session's refresh: the session was ended
+    Refresh,
 }
 
 /// Whether the store can e-mail a sign-in code
@@ -344,9 +374,16 @@ pub(crate) async fn refuse(
     );
     // every refusal is recorded; the admins hear of it once in a while
     if security_notice::first_in_a_while(customer.id, "staff_sign_in_refused") {
-        alert_admins(state, customer, client, &attempt, assessment);
+        alert_admins(
+            state,
+            customer,
+            client,
+            &attempt,
+            assessment,
+            Refused::SignIn,
+        );
     }
-    tell_owner_blocked(state, customer, client);
+    tell_owner_blocked(state, customer, client, Refused::SignIn);
 }
 
 /// Refuse a staff sign-in at the password step: the caller answers as for a wrong
@@ -366,11 +403,16 @@ pub(crate) fn refuse_silently(
     });
 }
 
-/// E-mail staff members that a sign-in with their password was refused, once in
-/// a while: if it wasn't them, the password is known and must change
-fn tell_owner_blocked(state: &AppState, customer: &Customer, client: &Client) {
+/// E-mail the owner, once in a while, that a staff sign-in with their password was
+/// refused (if it wasn't them, the password is known and must change), or that a
+/// session of theirs was ended for its risky refresh
+fn tell_owner_blocked(state: &AppState, customer: &Customer, client: &Client, what: Refused) {
+    let (notice, build): (_, BlockedNotice) = match what {
+        Refused::SignIn => ("sign_in_blocked", EmailNotificationFactory::sign_in_blocked),
+        Refused::Refresh => ("session_ended", EmailNotificationFactory::session_ended),
+    };
     if state.notification_service.is_none()
-        || !security_notice::first_in_a_while(customer.id, "sign_in_blocked")
+        || !security_notice::first_in_a_while(customer.id, notice)
     {
         return;
     }
@@ -380,7 +422,7 @@ fn tell_owner_blocked(state: &AppState, customer: &Customer, client: &Client) {
     let day = i18n::date(&about.locale, now.date_naive());
     let when = format!("{day} {} UTC", now.format("%H:%M"));
     let base = state.storefront_url.trim_end_matches('/');
-    let built = EmailNotificationFactory::sign_in_blocked(
+    let built = build(
         &customer.email,
         &about.name,
         &when,
@@ -392,22 +434,65 @@ fn tell_owner_blocked(state: &AppState, customer: &Customer, client: &Client) {
         &about.locale,
     );
     match built {
-        Ok(notification) => spawn_send(state, notification, "blocked sign-in notice"),
-        Err(e) => tracing::warn!("Blocked sign-in notice not built: {}", e),
+        Ok(notification) => spawn_send(state, notification, notice),
+        Err(e) => tracing::warn!("{} notice not built: {}", notice, e),
     }
 }
 
-/// E-mail the store's admin address about a refused staff sign-in
+/// [`EmailNotificationFactory::sign_in_blocked`] or
+/// [`EmailNotificationFactory::session_ended`]: recipient, name, when, place,
+/// address, browser, security page, branding, language
+type BlockedNotice = fn(
+    &str,
+    &str,
+    &str,
+    &str,
+    &str,
+    &str,
+    &str,
+    &BrandingConfig,
+    &str,
+) -> rcommerce_core::Result<Notification>;
+
+/// [`EmailNotificationFactory::staff_sign_in_refused`] or
+/// [`EmailNotificationFactory::staff_session_ended`]: recipient, staff name and
+/// e-mail, when, place, address, browser, checks fired, branding, language
+type StaffAlert = fn(
+    &str,
+    &str,
+    &str,
+    &str,
+    &str,
+    &str,
+    &str,
+    &str,
+    &BrandingConfig,
+    &str,
+) -> rcommerce_core::Result<Notification>;
+
+/// E-mail the store's admin address about a refused staff sign-in or a staff
+/// session ended for its risky refresh
 fn alert_admins(
     state: &AppState,
     customer: &Customer,
     client: &Client,
     attempt: &Attempt,
     assessment: &Assessment,
+    what: Refused,
 ) {
     if state.notification_service.is_none() {
         return;
     }
+    let (alert, build): (_, StaffAlert) = match what {
+        Refused::SignIn => (
+            "refused staff sign-in alert",
+            EmailNotificationFactory::staff_sign_in_refused,
+        ),
+        Refused::Refresh => (
+            "ended staff session alert",
+            EmailNotificationFactory::staff_session_ended,
+        ),
+    };
     let about = About::new(state, customer, client, attempt.place.as_ref());
     // the admins' language is the store's
     let locale = i18n::pick_locale([Some(state.email_locale.as_str())]);
@@ -418,7 +503,7 @@ fn alert_admins(
         .iter()
         .map(|f| format!("{} {}", f.check, f.score))
         .collect();
-    let built = EmailNotificationFactory::staff_sign_in_refused(
+    let built = build(
         &crate::routes::email_helpers::admin_email(state),
         &about.name,
         &customer.email,
@@ -431,8 +516,8 @@ fn alert_admins(
         &locale,
     );
     match built {
-        Ok(notification) => spawn_send(state, notification, "refused staff sign-in alert"),
-        Err(e) => tracing::warn!("Refused staff sign-in alert not built: {}", e),
+        Ok(notification) => spawn_send(state, notification, alert),
+        Err(e) => tracing::warn!("{} not built: {}", alert, e),
     }
 }
 

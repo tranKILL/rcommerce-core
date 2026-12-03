@@ -449,6 +449,54 @@ Si no ha sido usted, alguien conoce su contraseña: cámbiela ahora. {{ security
 {{ company_name }}
 '''
 
+[session_ended]
+subject = "Se ha cerrado una sesión de su cuenta"
+heading = "Se ha cerrado una sesión de su cuenta"
+intro = "Hola, {{ customer_name }}: una sesión de su cuenta de {{ company_name }} se ha usado desde un lugar o dispositivo que parecía demasiado arriesgado, por lo que se ha cerrado."
+when = "Cuándo"
+where = "Dónde"
+device = "Navegador o aplicación"
+if_you = "Si ha sido usted (de viaje, en otra red), vuelva a iniciar sesión."
+not_you = "Si no ha sido usted, es posible que alguien haya copiado su sesión desde uno de sus dispositivos: cierre la sesión en todas partes y cambie su contraseña."
+button = "Ver mis inicios de sesión"
+text = '''
+Hola, {{ customer_name }}: una sesión de su cuenta de {{ company_name }} se ha usado desde un lugar o dispositivo que parecía demasiado arriesgado, por lo que se ha cerrado.
+
+Cuándo: {{ when }}
+Dónde: {{ place }} ({{ ip }})
+Navegador o aplicación: {{ device }}
+
+Si ha sido usted (de viaje, en otra red), vuelva a iniciar sesión.
+
+Si no ha sido usted, es posible que alguien haya copiado su sesión desde uno de sus dispositivos: cierre la sesión en todas partes y cambie su contraseña. {{ security_url }}
+
+{{ company_name }}
+'''
+
+[staff_session_ended]
+subject = "Sesión de personal cerrada: {{ staff_email }}"
+heading = "Se ha cerrado una sesión del personal"
+intro = "Una sesión de una cuenta del personal de {{ company_name }} se ha usado desde un lugar o dispositivo que parecía demasiado arriesgado, y se ha cerrado."
+staff = "Miembro del personal"
+when = "Cuándo"
+where = "Dónde"
+device = "Navegador o aplicación"
+reasons = "Comprobaciones activadas"
+action = "Si no fue esa persona, es posible que su sesión se haya copiado desde uno de sus dispositivos: cierre sus sesiones y restablezca su contraseña en el back office. Si fue ella (de viaje, en otra red), puede volver a iniciar sesión."
+text = '''
+Una sesión de una cuenta del personal de {{ company_name }} se ha usado desde un lugar o dispositivo que parecía demasiado arriesgado, y se ha cerrado.
+
+Miembro del personal: {{ staff_name }} <{{ staff_email }}>
+Cuándo: {{ when }}
+Dónde: {{ place }} ({{ ip }})
+Navegador o aplicación: {{ device }}
+Comprobaciones activadas: {{ reasons }}
+
+Si no fue esa persona, es posible que su sesión se haya copiado desde uno de sus dispositivos: cierre sus sesiones y restablezca su contraseña en el back office. Si fue ella (de viaje, en otra red), puede volver a iniciar sesión.
+
+{{ company_name }}
+'''
+
 [stock_alert]
 subject = "De nuevo en stock: {{ product_name }}"
 heading = "De nuevo en stock"

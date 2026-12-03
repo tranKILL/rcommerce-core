@@ -1169,7 +1169,7 @@ async fn create_app_state(config: &Config) -> Result<AppState> {
         let (file, first) = rcommerce_core::services::geoip::GeoIpFile::shared(path);
         app_state.places = file.clone();
         if first {
-            spawn_geoip_refresh(file, suspicious.geoip_auto_update, &app_state);
+            spawn_geoip_refresh(file, suspicious.geoip_auto_update);
         }
     } else if suspicious.mode == rcommerce_core::config::SuspiciousLoginMode::Act {
         warn!(
@@ -1415,28 +1415,40 @@ fn spawn_cart_cleanup(config: &Config, app_state: &AppState) {
 }
 
 /// Keep the GeoIP database current: daily, download DB-IP Lite when the file is
-/// missing or a month old (`auto_update`), and read it again when it changed
-fn spawn_geoip_refresh(
-    file: Arc<rcommerce_core::services::geoip::GeoIpFile>,
-    auto_update: bool,
-    app_state: &AppState,
-) {
-    use rcommerce_core::services::geoip;
-    let db = app_state.db.clone();
+/// missing or a month old (`auto_update`), and read it again when it changed. One
+/// process at a time downloads a file (a lock file beside it); servers with a
+/// copy of their own each keep theirs.
+fn spawn_geoip_refresh(file: Arc<rcommerce_core::services::geoip::GeoIpFile>, auto_update: bool) {
+    use rcommerce_core::services::geoip::{self, Refresh};
+    use std::time::Duration;
     tokio::spawn(async move {
         loop {
+            let mut next = Duration::from_secs(24 * 3600);
             if auto_update && geoip::is_older_than(file.path(), 32) {
-                let run = geoip::download_dbip_lite(file.path());
-                match run_exclusive(db.pool(), job_names::GEOIP_UPDATE, run).await {
-                    Ok(Some(url)) => info!("GeoIP database downloaded from {}", url),
-                    Ok(None) => {}
-                    Err(e) => warn!("GeoIP database not downloaded: {}", e),
-                }
+                // missing or old still: checked again soon, not in a day
+                next = match geoip::refresh_dbip_lite(file.path(), 32).await {
+                    Ok(Refresh::Downloaded(url)) => {
+                        info!("GeoIP database downloaded from {}", url);
+                        next
+                    }
+                    Ok(Refresh::Fresh) => next,
+                    Ok(Refresh::Busy) => {
+                        info!("GeoIP database: another process is downloading it; checking again in 15 minutes");
+                        Duration::from_secs(15 * 60)
+                    }
+                    Err(e) => {
+                        warn!(
+                            "GeoIP database not downloaded: {}; trying again in an hour",
+                            e
+                        );
+                        Duration::from_secs(3600)
+                    }
+                };
             }
             // reading the file takes a while: off the async workers
             let reload = file.clone();
             let _ = tokio::task::spawn_blocking(move || reload.reload_if_changed()).await;
-            tokio::time::sleep(std::time::Duration::from_secs(24 * 3600)).await;
+            tokio::time::sleep(next).await;
         }
     });
 }

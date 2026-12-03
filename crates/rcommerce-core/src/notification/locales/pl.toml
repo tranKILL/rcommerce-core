@@ -449,6 +449,54 @@ Jeśli to nie Ty, ktoś zna Twoje hasło: zmień je teraz. {{ security_url }}
 {{ company_name }}
 '''
 
+[session_ended]
+subject = "Zakończono sesję Twojego konta"
+heading = "Zakończono sesję Twojego konta"
+intro = "Dzień dobry, {{ customer_name }}! Sesja Twojego konta w {{ company_name }} została użyta z miejsca lub urządzenia, które wydało się zbyt ryzykowne, dlatego została zakończona."
+when = "Kiedy"
+where = "Gdzie"
+device = "Przeglądarka lub aplikacja"
+if_you = "Jeśli to Ty (w podróży, w innej sieci), zaloguj się ponownie."
+not_you = "Jeśli to nie Ty, ktoś mógł skopiować Twoją sesję z jednego z Twoich urządzeń: wyloguj się wszędzie i zmień hasło."
+button = "Zobacz moje logowania"
+text = '''
+Dzień dobry, {{ customer_name }}! Sesja Twojego konta w {{ company_name }} została użyta z miejsca lub urządzenia, które wydało się zbyt ryzykowne, dlatego została zakończona.
+
+Kiedy: {{ when }}
+Gdzie: {{ place }} ({{ ip }})
+Przeglądarka lub aplikacja: {{ device }}
+
+Jeśli to Ty (w podróży, w innej sieci), zaloguj się ponownie.
+
+Jeśli to nie Ty, ktoś mógł skopiować Twoją sesję z jednego z Twoich urządzeń: wyloguj się wszędzie i zmień hasło. {{ security_url }}
+
+{{ company_name }}
+'''
+
+[staff_session_ended]
+subject = "Zakończono sesję pracownika: {{ staff_email }}"
+heading = "Zakończono sesję pracownika"
+intro = "Sesja konta pracownika w {{ company_name }} została użyta z miejsca lub urządzenia, które wydało się zbyt ryzykowne, i została zakończona."
+staff = "Pracownik"
+when = "Kiedy"
+where = "Gdzie"
+device = "Przeglądarka lub aplikacja"
+reasons = "Kontrole, które zadziałały"
+action = "Jeśli to nie była ta osoba, jej sesja mogła zostać skopiowana z jednego z jej urządzeń: zakończ jej sesje i zresetuj jej hasło w panelu. Jeśli to była ona (w podróży, w innej sieci), może zalogować się ponownie."
+text = '''
+Sesja konta pracownika w {{ company_name }} została użyta z miejsca lub urządzenia, które wydało się zbyt ryzykowne, i została zakończona.
+
+Pracownik: {{ staff_name }} <{{ staff_email }}>
+Kiedy: {{ when }}
+Gdzie: {{ place }} ({{ ip }})
+Przeglądarka lub aplikacja: {{ device }}
+Kontrole, które zadziałały: {{ reasons }}
+
+Jeśli to nie była ta osoba, jej sesja mogła zostać skopiowana z jednego z jej urządzeń: zakończ jej sesje i zresetuj jej hasło w panelu. Jeśli to była ona (w podróży, w innej sieci), może zalogować się ponownie.
+
+{{ company_name }}
+'''
+
 [stock_alert]
 subject = "Znów dostępne: {{ product_name }}"
 heading = "Znów dostępne"

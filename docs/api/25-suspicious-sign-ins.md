@@ -37,10 +37,13 @@ hide the sign-ins.
 | `impossible_travel` | 50 | the trip from the last successful sign-in's place would be faster than `max_speed_kmh` (1000), for places 100 km or more apart |
 | `country_not_allowed` | 40 | the country is not in `allowed_countries` (ISO codes, e.g. `["BE", "NL", "FR"]`; empty by default, which allows any) |
 | `countries_in_an_hour` | 40 | this sign-in makes `countries_per_hour` (3) countries or more within an hour (2 is ordinary near a border) |
-| `failures_before` | 20 | `failures_count` (3) failed attempts or more in the 15 minutes before, from the same /24 (IPv4) or /48 (IPv6) network or the same device: someone else's wrong passwords typed elsewhere don't push the owner's sign-in up |
+| `failures_before` | 20 | `failures_count` (3) failed attempts or more in the 15 minutes before, from the same /24 (IPv4) or /48 (IPv6) network or the same device |
+| `failures_elsewhere` | 20 | `failures_count` (3) failed attempts or more in the 15 minutes before from anywhere, when the sign-in comes from a device and a network the account never signed in with: guessing spread over many networks counts against whoever then signs in from yet another one. Someone else can type these, so this check raises a sign-in to medium at most |
 | `recovery_code` | 20 | a recovery code was the second step |
 
-The total gives the level: `medium` from 40, `high` from 70 (`medium`, `high`).
+The total gives the level: `medium` from 40, `high` from 70 (`medium`, `high`). High
+needs 70 without `failures_elsewhere`: wrong passwords typed elsewhere by someone
+else can get the owner e-mailed, never their sign-in refused.
 
 An address without a known place (no GeoIP database, a private address) leaves the
 place checks silent; the device and address checks still count.
@@ -112,15 +115,19 @@ the setup token) is recorded like any other and gives a device token.
 
 **Failed attempts** (a wrong password, a wrong second step) are recorded in the
 background, so a known account answers as fast as an unknown e-mail. They count in
-`failures_before` for the next sign-in from their network or device. An IPv4 address
+`failures_before` for the next sign-in from their network or device, and in
+`failures_elsewhere` for a sign-in from a device and a network new to the account. An IPv4 address
 seen as IPv6 (`::ffff:a.b.c.d`, on a dual-stack listener) counts as the IPv4 address
 it is.
 
 **Refreshing a session** (`POST /auth/refresh`) is scored too, against the account's
 sign-ins; send `X-Device-Token` with it. A high-risk refresh (a stolen refresh token
 used from far away) ends the session (`revoked_reason` `risky_refresh`, its access
-tokens with it) and answers `401`; it is recorded as `refused` with method `refresh`.
-Other refreshes are not recorded: they are no sign-ins, and their addresses don't
+tokens with it) and answers `401`; it is recorded as `refused` with method `refresh`,
+the owner is e-mailed ("A session of your account was ended": when, where, which
+browser, and to sign out everywhere and change the password if it wasn't them) and,
+for a staff member, the store's admin address is alerted ("Staff session ended", with
+the checks that fired); each at most once in a while per account. Other refreshes are not recorded: they are no sign-ins, and their addresses don't
 become the account's known ones. In `monitor` mode refreshes are scored in the
 background and a high-risk one is only logged. A refresh sent with a valid device
 token answers it renewed for another 180 days (`device_token`): keep it in place of
@@ -222,7 +229,10 @@ Places come from a local database file in the MaxMind format: DB-IP Lite City
   can reach `high` (the API warns at start in `act` mode).
 - `geoip_auto_update = true` (default): once a day the API checks the file, and
   downloads this month's DB-IP Lite City to `geoip_path` when the file is missing or
-  older than 32 days (one store instance at a time). The download is over HTTPS only
+  older than 32 days. One process at a time downloads a file (a `<file name>.lock`
+  file beside it, taken over after an hour from a process that stopped); while
+  another process downloads it the check comes back after 15 minutes, after a failed
+  download after an hour. Servers with a copy of their own each keep theirs current. The download is over HTTPS only
   and goes to disk as it comes (at most 256 MB), is unpacked from disk beside the
   file (at most 512 MB), checked, and renamed over it; the files left on the way are
   removed whatever happens. Stores of one process naming the same file share one copy

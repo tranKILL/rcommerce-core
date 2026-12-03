@@ -78,6 +78,11 @@ pub struct Rules {
     /// same /24 or /48 network or the same device
     pub failures_before: u32,
     pub failures_count: usize,
+    /// `failures_count` failed attempts or more in the 15 minutes before from
+    /// anywhere, when the attempt comes from a device and a network the account
+    /// never signed in with. Someone else can type them, so this check raises a
+    /// sign-in to medium at most: it never makes one high on its own
+    pub failures_elsewhere: u32,
     /// A recovery code as the second step
     pub recovery_code: u32,
 }
@@ -98,6 +103,7 @@ impl Default for Rules {
             countries_per_hour: 3,
             failures_before: 20,
             failures_count: 3,
+            failures_elsewhere: 20,
             recovery_code: 20,
         }
     }
@@ -165,6 +171,10 @@ impl Assessor {
                 score: rules.failures_before,
                 count: rules.failures_count,
             }),
+            Box::new(FailuresElsewhere {
+                score: rules.failures_elsewhere,
+                count: rules.failures_count,
+            }),
             Box::new(RecoveryCode(rules.recovery_code)),
         ];
         Self {
@@ -181,7 +191,8 @@ impl Assessor {
     }
 
     /// Score `attempt` against `history` (the account's earlier attempts, newest
-    /// first). A check scored 0 is off: it never shows among the flags.
+    /// first). A check scored 0 is off: it never shows among the flags. High needs
+    /// `high` without the checks someone else can fire ([`UP_TO_MEDIUM`]).
     pub fn assess(&self, history: &[Attempt], attempt: &Attempt) -> Assessment {
         let flags: Vec<Flag> = self
             .checks
@@ -190,7 +201,12 @@ impl Assessor {
             .filter(|f| f.score > 0)
             .collect();
         let score = flags.iter().map(|f| f.score).sum();
-        let level = if score >= self.high {
+        let firm: u32 = flags
+            .iter()
+            .filter(|f| !UP_TO_MEDIUM.contains(&f.check))
+            .map(|f| f.score)
+            .sum();
+        let level = if firm >= self.high {
             Level::High
         } else if score >= self.medium {
             Level::Medium
@@ -204,6 +220,10 @@ impl Assessor {
         }
     }
 }
+
+/// Checks someone else can fire (wrong passwords typed elsewhere): they raise a
+/// sign-in to medium at most, so that they can't get the owner's sign-in refused
+const UP_TO_MEDIUM: [&str; 1] = ["failures_elsewhere"];
 
 /// How far back failed attempts count against a sign-in, in minutes
 pub const FAILURE_WINDOW_MINUTES: i64 = 15;
@@ -357,6 +377,32 @@ pub fn same_network(a: IpAddr, b: IpAddr) -> bool {
     }
 }
 
+/// Whether `a` came from `attempt`'s /24 or /48 network or from its device
+fn near(a: &Attempt, attempt: &Attempt) -> bool {
+    same_network(a.ip, attempt.ip) || (a.device.is_some() && a.device == attempt.device)
+}
+
+/// Whether `attempt` comes from a device and a network the account never signed in
+/// with, although it signed in before (`history`: its earlier attempts). Failures
+/// from anywhere count against such a sign-in ([`FailuresElsewhere`]): someone who
+/// guessed the password from many networks signs in from yet another one, while
+/// the owner's own device or network is never pushed up by someone else's wrong
+/// passwords.
+pub fn unfamiliar(history: &[Attempt], attempt: &Attempt) -> bool {
+    sign_ins(history).next().is_some() && !sign_ins(history).any(|a| near(a, attempt))
+}
+
+/// The failed attempts of the 15 minutes before `attempt`
+fn failures_before<'a>(
+    history: &'a [Attempt],
+    attempt: &Attempt,
+) -> impl Iterator<Item = &'a Attempt> {
+    let since = attempt.at - Duration::minutes(FAILURE_WINDOW_MINUTES);
+    history
+        .iter()
+        .filter(move |a| !a.succeeded && a.at >= since)
+}
+
 /// `count` failed attempts or more in the 15 minutes before, from this attempt's
 /// network or device: wrong passwords typed elsewhere by someone else can't push
 /// the owner's sign-in up
@@ -367,16 +413,35 @@ struct FailuresBefore {
 
 impl Check for FailuresBefore {
     fn check(&self, history: &[Attempt], attempt: &Attempt) -> Option<Flag> {
-        let since = attempt.at - Duration::minutes(FAILURE_WINDOW_MINUTES);
-        let near = |a: &Attempt| {
-            same_network(a.ip, attempt.ip) || (a.device.is_some() && a.device == attempt.device)
-        };
-        let failures = history
-            .iter()
-            .filter(|a| !a.succeeded && a.at >= since && near(a))
+        let failures = failures_before(history, attempt)
+            .filter(|a| near(a, attempt))
             .count();
         (failures >= self.count).then_some(Flag {
             check: "failures_before",
+            score: self.score,
+        })
+    }
+}
+
+/// `count` failed attempts or more in the 15 minutes before from anywhere, against
+/// an [`unfamiliar`] attempt whose own network and device saw fewer: guessing
+/// spread over many networks. One of [`UP_TO_MEDIUM`]
+struct FailuresElsewhere {
+    score: u32,
+    count: usize,
+}
+
+impl Check for FailuresElsewhere {
+    fn check(&self, history: &[Attempt], attempt: &Attempt) -> Option<Flag> {
+        if !unfamiliar(history, attempt) {
+            return None;
+        }
+        let all = failures_before(history, attempt).count();
+        let near_by = failures_before(history, attempt)
+            .filter(|a| near(a, attempt))
+            .count();
+        (all >= self.count && near_by < self.count).then_some(Flag {
+            check: "failures_elsewhere",
             score: self.score,
         })
     }
@@ -660,7 +725,95 @@ mod tests {
     }
 
     #[test]
-    fn only_failures_from_the_same_network_or_device_count() {
+    fn failures_elsewhere_count_against_a_device_and_network_never_used() {
+        let failed = |ip: &str| Attempt {
+            ip: ip.parse().unwrap(),
+            device: None,
+            succeeded: false,
+            ..minutes_ago(2, brussels())
+        };
+        let history = [
+            failed("192.0.2.50"),
+            failed("198.51.100.20"),
+            failed("2001:db8::1"),
+            usual(24),
+        ];
+        // whoever guessed from many networks signs in from yet another one
+        let stranger = Attempt {
+            ip: "100.64.0.9".parse().unwrap(),
+            device: device(7),
+            place: None,
+            ..usual(0)
+        };
+        assert_eq!(
+            checks(&assess(&history, &stranger)),
+            ["new_device", "new_ip", "failures_elsewhere"]
+        );
+        // the owner's device on the move, or a new phone at home: not theirs
+        let on_the_move = Attempt {
+            ip: "100.64.0.9".parse().unwrap(),
+            place: None,
+            ..usual(0)
+        };
+        assert_eq!(checks(&assess(&history, &on_the_move)), ["new_ip"]);
+        let new_phone_at_home = Attempt {
+            ip: "203.0.113.50".parse().unwrap(),
+            device: device(7),
+            ..usual(0)
+        };
+        assert_eq!(
+            checks(&assess(&history, &new_phone_at_home)),
+            ["new_device", "new_ip"]
+        );
+        // a first sign-in is new to nothing, failures elsewhere included
+        assert_eq!(assess(&history[..3], &stranger).flags, []);
+    }
+
+    #[test]
+    fn failures_elsewhere_raise_a_sign_in_to_medium_at_most() {
+        let failed = |ip: &str| Attempt {
+            ip: ip.parse().unwrap(),
+            device: None,
+            succeeded: false,
+            ..minutes_ago(2, brussels())
+        };
+        let history = [
+            failed("192.0.2.50"),
+            failed("198.51.100.20"),
+            failed("2001:db8::1"),
+            usual(24),
+        ];
+        // the owner abroad on a new laptop while someone guesses elsewhere: 85, but
+        // without the guesser's failures 65, so medium (e-mailed), not refused
+        let abroad = Attempt {
+            ip: "100.64.0.9".parse().unwrap(),
+            device: device(7),
+            ..minutes_ago(0, new_york())
+        };
+        let a = assess(&history, &abroad);
+        assert_eq!(
+            checks(&a),
+            ["new_device", "new_ip", "new_country", "failures_elsewhere"]
+        );
+        assert_eq!((a.score, a.level), (85, Level::Medium));
+
+        // the same failures typed from the attempt's own network: high
+        let near = [
+            failed("100.64.0.20"),
+            failed("100.64.0.21"),
+            failed("100.64.0.22"),
+            usual(24),
+        ];
+        let a = assess(&near, &abroad);
+        assert_eq!(
+            checks(&a),
+            ["new_device", "new_ip", "new_country", "failures_before"]
+        );
+        assert_eq!((a.score, a.level), (85, Level::High));
+    }
+
+    #[test]
+    fn against_a_familiar_sign_in_only_failures_from_its_network_or_device_count() {
         let failed = |ip: &str, device| Attempt {
             ip: ip.parse().unwrap(),
             device,

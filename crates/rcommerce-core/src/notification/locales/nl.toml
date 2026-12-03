@@ -449,6 +449,54 @@ Was u dit niet? Dan kent iemand uw wachtwoord: wijzig het nu. {{ security_url }}
 {{ company_name }}
 '''
 
+[session_ended]
+subject = "Een sessie van uw account is beëindigd"
+heading = "Een sessie van uw account is beëindigd"
+intro = "Beste {{ customer_name }}, een sessie van uw account bij {{ company_name }} werd gebruikt vanaf een plaats of toestel dat te riskant leek, en is daarom beëindigd."
+when = "Wanneer"
+where = "Waar"
+device = "Browser of app"
+if_you = "Was u dit zelf (op reis, op een ander netwerk)? Meld u dan opnieuw aan."
+not_you = "Was u dit niet? Dan heeft iemand misschien uw sessie gekopieerd van een van uw toestellen: meld u overal af en wijzig uw wachtwoord."
+button = "Mijn aanmeldingen bekijken"
+text = '''
+Beste {{ customer_name }}, een sessie van uw account bij {{ company_name }} werd gebruikt vanaf een plaats of toestel dat te riskant leek, en is daarom beëindigd.
+
+Wanneer: {{ when }}
+Waar: {{ place }} ({{ ip }})
+Browser of app: {{ device }}
+
+Was u dit zelf (op reis, op een ander netwerk)? Meld u dan opnieuw aan.
+
+Was u dit niet? Dan heeft iemand misschien uw sessie gekopieerd van een van uw toestellen: meld u overal af en wijzig uw wachtwoord. {{ security_url }}
+
+{{ company_name }}
+'''
+
+[staff_session_ended]
+subject = "Sessie van personeelslid beëindigd: {{ staff_email }}"
+heading = "Een sessie van het personeel is beëindigd"
+intro = "Een sessie van een personeelsaccount bij {{ company_name }} werd gebruikt vanaf een plaats of toestel dat te riskant leek, en is beëindigd."
+staff = "Personeelslid"
+when = "Wanneer"
+where = "Waar"
+device = "Browser of app"
+reasons = "Controles die aansloegen"
+action = "Was het deze persoon niet? Dan is de sessie misschien gekopieerd van een van diens toestellen: beëindig de sessies en stel het wachtwoord opnieuw in in de backoffice. Was het wel deze persoon (op reis, op een ander netwerk)? Dan kan die zich opnieuw aanmelden."
+text = '''
+Een sessie van een personeelsaccount bij {{ company_name }} werd gebruikt vanaf een plaats of toestel dat te riskant leek, en is beëindigd.
+
+Personeelslid: {{ staff_name }} <{{ staff_email }}>
+Wanneer: {{ when }}
+Waar: {{ place }} ({{ ip }})
+Browser of app: {{ device }}
+Controles die aansloegen: {{ reasons }}
+
+Was het deze persoon niet? Dan is de sessie misschien gekopieerd van een van diens toestellen: beëindig de sessies en stel het wachtwoord opnieuw in in de backoffice. Was het wel deze persoon (op reis, op een ander netwerk)? Dan kan die zich opnieuw aanmelden.
+
+{{ company_name }}
+'''
+
 [stock_alert]
 subject = "Weer op voorraad: {{ product_name }}"
 heading = "Weer op voorraad"

@@ -86,8 +86,10 @@ impl NotificationTemplate {
             "security_notice_html" => Ok(Self::security_notice_html()),
             "new_sign_in_html" => Ok(Self::new_sign_in_html()),
             "sign_in_code_html" => Ok(Self::sign_in_code_html()),
-            "staff_sign_in_refused_html" => Ok(Self::staff_sign_in_refused_html()),
-            "sign_in_blocked_html" => Ok(Self::sign_in_blocked_html()),
+            "staff_sign_in_refused_html" => Ok(Self::staff_alert_html(id, "Staff Sign-in Refused")),
+            "staff_session_ended_html" => Ok(Self::staff_alert_html(id, "Staff Session Ended")),
+            "sign_in_blocked_html" => Ok(Self::blocked_notice_html(id, "Sign-in Blocked")),
+            "session_ended_html" => Ok(Self::blocked_notice_html(id, "Session Ended")),
             "stock_alert_html" => Ok(Self::stock_alert_html()),
             "cart_reminder_html" => Ok(Self::cart_reminder_html()),
             "verify_email_html" => Ok(Self::verify_email_html()),
@@ -890,10 +892,12 @@ Questions? {{ contact_support_url }}
     }
 
     /// Tell the store's admins that a staff sign-in was refused for its risk
-    fn staff_sign_in_refused_html() -> Self {
+    /// (`staff_sign_in_refused_html`), or a staff session ended for its risky
+    /// refresh (`staff_session_ended_html`): one layout, the texts of section `id`
+    fn staff_alert_html(id: &str, name: &str) -> Self {
         Self {
-            id: "staff_sign_in_refused_html".to_string(),
-            name: "Staff Sign-in Refused HTML".to_string(),
+            id: id.to_string(),
+            name: format!("{name} HTML"),
             subject: "{{ t.subject }}".to_string(),
             body: "{{ t.text }}".to_string(),
             html_body: Some(
@@ -916,11 +920,13 @@ Questions? {{ contact_support_url }}
     }
 
     /// Tell staff members that a sign-in with their password was refused for its
-    /// risk, so they change it if it wasn't them
-    fn sign_in_blocked_html() -> Self {
+    /// risk, so they change it if it wasn't them (`sign_in_blocked_html`), or an
+    /// account's owner that a session ended for its risky refresh
+    /// (`session_ended_html`): one layout, the texts of section `id`
+    fn blocked_notice_html(id: &str, name: &str) -> Self {
         Self {
-            id: "sign_in_blocked_html".to_string(),
-            name: "Sign-in Blocked HTML".to_string(),
+            id: id.to_string(),
+            name: format!("{name} HTML"),
             subject: "{{ t.subject }}".to_string(),
             body: "{{ t.text }}".to_string(),
             html_body: Some(
