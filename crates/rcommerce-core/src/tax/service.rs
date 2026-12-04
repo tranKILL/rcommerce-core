@@ -722,9 +722,9 @@ mod tests {
         }
     }
 
-    /// Every mix of the country, type and search filters finds its zones: the
-    /// search alone, or with only a country, no longer numbers its placeholders past
-    /// the values bound
+    /// Every mix of the country, type and search filters finds its zones, and no
+    /// filter finds them all: the search alone, or with only a country, no longer
+    /// numbers its placeholders past the values bound
     #[tokio::test]
     async fn tax_zones_filter_by_any_mix_of_country_type_and_search() {
         let Some(pool) = test_pool().await else {
@@ -773,6 +773,17 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(found(both), [code("b")]);
+
+        // No filter at all: every zone, ours among them
+        let unfiltered = TaxZoneQuery {
+            country_code: None,
+            zone_type: None,
+            search: None,
+        };
+        let every = found(service.get_tax_zones(&unfiltered).await.unwrap());
+        for suffix in ["a", "b", "c"] {
+            assert!(every.contains(&code(suffix)), "zone {suffix} missing");
+        }
 
         sqlx::query("DELETE FROM tax_zones WHERE code LIKE $1")
             .bind(format!("ZT{mark}%"))
