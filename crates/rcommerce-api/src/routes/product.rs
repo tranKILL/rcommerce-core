@@ -137,9 +137,9 @@ async fn product_page(
         }
         _ => {
             let product_ids = if on_sale {
+                let promotions = state.retail_promotions.get().await?;
                 let mut conn = state.db.pool().acquire().await?;
-                promotion_service::on_sale_products(&mut conn, &promotion_service::Buyer::default())
-                    .await?
+                promotion_service::on_sale_products(&mut conn, &promotions).await?
             } else {
                 None
             };
@@ -203,14 +203,21 @@ struct ProductCards {
 }
 
 /// The retail promotions of products (reduced price, prior price, offers);
-/// signed-in trade customers get theirs from `/customers/me/prices`
+/// signed-in trade customers get theirs from `/customers/me/prices`. The
+/// promotions come from the store's short-lived copy (`retail_promotions`).
 pub(crate) async fn retail_offers(
     state: &AppState,
     products: &[(Uuid, rust_decimal::Decimal)],
 ) -> rcommerce_core::Result<HashMap<Uuid, ProductOffers>> {
+    if products.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let promotions = state.retail_promotions.get().await?;
+    if promotions.is_empty() {
+        return Ok(HashMap::new());
+    }
     let mut conn = state.db.pool().acquire().await?;
-    promotion_service::product_offers(&mut conn, &promotion_service::Buyer::default(), products)
-        .await
+    promotion_service::product_offers(&mut conn, &promotions, products).await
 }
 
 impl ProductCards {

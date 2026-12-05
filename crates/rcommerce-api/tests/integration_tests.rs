@@ -6670,6 +6670,68 @@ async fn test_catalogue_promotions_reach_their_audience() {
     app.cleanup().await.ok();
 }
 
+/// The reduced price a shopper (not signed in) sees for the first product of
+/// `path`: a product page or a listing
+async fn shown_price(app: &TestApp, path: &str) -> Option<Decimal> {
+    let url = format!("{}/api/v1{path}", app.base_url());
+    let response = app.http_client.get(url).send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    let body: serde_json::Value = response.json().await.unwrap();
+    let product = match body.get("product") {
+        Some(product) => product,
+        None => &body["products"][0],
+    };
+    let price = &product["promotion"]["price"];
+    (!price.is_null()).then(|| money(price))
+}
+
+/// Listings and product pages keep the retail promotions a few seconds, yet
+/// every staff change shows at once: switched off, on again, changed, deleted
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn test_staff_promotion_changes_show_at_once() {
+    let app = TestApp::new().await.expect("Failed to create test app");
+    let admin = app.admin_token().await.expect("Failed to create admin");
+    let (product, category) = product_in_category(&app, Decimal::new(5000, 2)).await;
+    let page = format!("/products/{product}");
+    let listing = format!("/products?category=bricks-{category}");
+    assert_eq!(shown_price(&app, &page).await, None);
+    assert_eq!(shown_price(&app, &listing).await, None);
+
+    let sale = serde_json::json!({"name": "Flash sale", "kind": "percent_off", "value": 20,
+        "scope": "product", "target_id": product});
+    let id = new_promotion(&app, &admin, sale).await;
+    let twenty_off = Some(Decimal::new(4000, 2));
+    assert_eq!(shown_price(&app, &page).await, twenty_off, "created");
+    assert_eq!(shown_price(&app, &listing).await, twenty_off, "created");
+
+    let active = format!("/admin/promotions/{id}/active");
+    let off = serde_json::json!({"active": false});
+    let (status, _) = call_json(&app, &admin, &active, Some(off)).await;
+    assert_eq!(status, 200);
+    assert_eq!(shown_price(&app, &page).await, None, "switched off");
+    assert_eq!(shown_price(&app, &listing).await, None, "switched off");
+    let on = serde_json::json!({"active": true});
+    let (status, _) = call_json(&app, &admin, &active, Some(on)).await;
+    assert_eq!(status, 200);
+    assert_eq!(shown_price(&app, &page).await, twenty_off, "on again");
+
+    let path = format!("/admin/promotions/{id}");
+    let ten = serde_json::json!({"name": "Flash sale", "kind": "percent_off", "value": 10,
+        "scope": "product", "target_id": product});
+    let (status, _) = send_json(&app, reqwest::Method::PUT, &admin, &path, Some(ten)).await;
+    assert_eq!(status, 200);
+    let ten_off = Some(Decimal::new(4500, 2));
+    assert_eq!(shown_price(&app, &page).await, ten_off, "changed");
+    assert_eq!(shown_price(&app, &listing).await, ten_off, "changed");
+
+    let (status, _) = send_json(&app, reqwest::Method::DELETE, &admin, &path, None).await;
+    assert_eq!(status, 204);
+    assert_eq!(shown_price(&app, &page).await, None, "deleted");
+    assert_eq!(shown_price(&app, &listing).await, None, "deleted");
+    app.cleanup().await.ok();
+}
+
 /// Buy 2 get 1, a spending tier and a gift on the same lines when they are
 /// combinable; a non-combinable tier leaves the line buy X get Y took
 #[tokio::test]
@@ -7865,6 +7927,12 @@ async fn test_finance_and_marketing_reports() {
     assign_role(&app, &admin, trade.id, serde_json::json!(["reports:read"])).await;
     let (status, _) = call_json(&app, &token, "/admin/analytics/marketing", None).await;
     assert_eq!(status, 200);
+    // The promotion is live on every product: the tests after this one must not see it
+    sqlx::query("DELETE FROM promotions WHERE id = $1")
+        .bind(promotion)
+        .execute(&app.db_pool)
+        .await
+        .unwrap();
     app.cleanup().await.ok();
 }
 

@@ -20,6 +20,16 @@ An unknown `sort`, or `min_price` above `max_price`, is a `400` validation error
 (confirmed, processing, shipped, delivered or completed; test and draft orders left
 out), newest first among equals.
 
+## Retail promotions on listings and product pages
+
+Listings, product pages and `on_sale` read the retail promotions from a copy each
+store keeps for 5 seconds, not from the database at every request. Staff changes
+under `/admin/promotions` (create, replace, switch on or off, delete) clear the
+copy, so they show at once. A promotion's end applies at every request. Its
+start, a usage limit being reached, and changes made outside this API process
+(another instance, SQL) show within 5 seconds. Carts and checkout always read the
+promotions afresh, so what a customer is charged never comes from the copy.
+
 ## Categories
 
 `GET /api/v1/categories` gives each category its `product_count`: the active products

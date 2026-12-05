@@ -29,6 +29,7 @@
 //! Omnibus rule), read from the price history.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use chrono::{DateTime, Duration, Utc};
 use rust_decimal::Decimal;
@@ -447,13 +448,106 @@ pub async fn live_promotions(conn: &mut PgConnection, buyer: &Buyer) -> Result<V
         .await?)
 }
 
+/// The promotions shoppers who are not signed in see on listings and product
+/// pages (`live_promotions` of `Buyer::default()`), read from the database at
+/// most once per period. One per store, in its state: stores never share
+/// promotions.
+///
+/// Staff changes call [`RetailPromotions::clear`], so they show at once. A
+/// promotion's end applies at every read, on this server's clock; its start,
+/// its usage limit and changes made outside this process show at the next
+/// read. Carts and checkout never use it: what a customer is charged is always
+/// read afresh.
+///
+/// Requests that find the copy stale read the database side by side, as they
+/// did before the copy existed: none waits for another, so a slow database
+/// never queues the catalogue behind one read.
+pub struct RetailPromotions {
+    /// The store's own database: the copy can only hold this store's promotions
+    pool: PgPool,
+    period: std::time::Duration,
+    kept: std::sync::Mutex<Kept>,
+}
+
+#[derive(Default)]
+struct Kept {
+    /// Raised by `clear`, so a read begun before a change does not keep its result
+    generation: u64,
+    promotions: Option<(std::time::Instant, Arc<[Promotion]>)>,
+}
+
+impl RetailPromotions {
+    /// How long listings and product pages keep the promotions
+    pub const PERIOD: std::time::Duration = std::time::Duration::from_secs(5);
+
+    /// The promotions of the store whose database is `pool`, read again once
+    /// `period` has passed since the last read (zero: at every request)
+    pub fn new(pool: PgPool, period: std::time::Duration) -> Self {
+        Self {
+            pool,
+            period,
+            kept: std::sync::Mutex::default(),
+        }
+    }
+
+    /// The retail promotions in force now
+    pub async fn get(&self) -> Result<Arc<[Promotion]>> {
+        self.get_at(Utc::now()).await
+    }
+
+    /// The retail promotions kept (or read again), without those ended at `now`
+    pub(crate) async fn get_at(&self, now: DateTime<Utc>) -> Result<Arc<[Promotion]>> {
+        let generation = {
+            let kept = self.lock();
+            match &kept.promotions {
+                Some((at, promotions)) if at.elapsed() < self.period => {
+                    return Ok(running(promotions.clone(), now));
+                }
+                _ => kept.generation,
+            }
+        };
+        let mut conn = self.pool.acquire().await?;
+        let read: Arc<[Promotion]> = live_promotions(&mut conn, &Buyer::default()).await?.into();
+        let mut kept = self.lock();
+        if kept.generation == generation {
+            kept.promotions = Some((std::time::Instant::now(), read.clone()));
+        }
+        drop(kept);
+        Ok(running(read, now))
+    }
+
+    /// Forget the promotions kept: the next read gets them from the database
+    pub fn clear(&self) {
+        let mut kept = self.lock();
+        kept.generation += 1;
+        kept.promotions = None;
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Kept> {
+        self.kept
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// `promotions` not ended at `now` (the same list when none has)
+fn running(promotions: Arc<[Promotion]>, now: DateTime<Utc>) -> Arc<[Promotion]> {
+    let ended = |p: &Promotion| p.ends_at.is_some_and(|end| end <= now);
+    if !promotions.iter().any(ended) {
+        return promotions;
+    }
+    promotions.iter().filter(|p| !ended(p)).cloned().collect()
+}
+
 /// The products a shopper sees an offer on (a reduced price, or a promotion
-/// such as buy X get Y): those the live promotions for `buyer` cover, except
-/// promotions on the whole cart. `None`: every product.
-pub async fn on_sale_products(conn: &mut PgConnection, buyer: &Buyer) -> Result<Option<Vec<Uuid>>> {
-    let promotions: Vec<Promotion> = live_promotions(&mut *conn, buyer)
-        .await?
-        .into_iter()
+/// such as buy X get Y): those `promotions` (in force for the shopper) cover,
+/// except promotions on the whole cart. `None`: every product.
+pub async fn on_sale_products(
+    conn: &mut PgConnection,
+    promotions: &[Promotion],
+) -> Result<Option<Vec<Uuid>>> {
+    let promotions: Vec<&Promotion> = promotions
+        .iter()
         .filter(|p| p.scope != "all" || !CART_KINDS.contains(&p.kind.as_str()))
         .collect();
     if promotions.iter().any(|p| p.scope == "all") {
@@ -562,14 +656,14 @@ pub struct ProductOffers {
     pub offers: Vec<Offer>,
 }
 
-/// The offers of each product in force for `buyer`; `items`: (product,
-/// catalogue price). Products without any are left out.
+/// The offers of each product among `promotions` (those in force for the
+/// shopper); `items`: (product, catalogue price). Products without any are
+/// left out.
 pub async fn product_offers(
     conn: &mut PgConnection,
-    buyer: &Buyer,
+    promotions: &[Promotion],
     items: &[(Uuid, Decimal)],
 ) -> Result<HashMap<Uuid, ProductOffers>> {
-    let promotions = live_promotions(&mut *conn, buyer).await?;
     if promotions.is_empty() || items.is_empty() {
         return Ok(HashMap::new());
     }
@@ -583,7 +677,7 @@ pub async fn product_offers(
     let none = HashSet::new();
     for (product, base) in items {
         let categories = paths.get(product).unwrap_or(&none);
-        let offers = offers_for(&promotions, *product, categories, *base);
+        let offers = offers_for(promotions, *product, categories, *base);
         if offers != ProductOffers::default() {
             found.insert(*product, offers);
         }
@@ -1317,5 +1411,92 @@ mod tests {
         })
         .is_err());
         assert!(check(&new("gift")).is_err());
+    }
+
+    /// DB-backed tests: require PostgreSQL via TEST_DATABASE_URL; skipped without it
+    async fn test_pool() -> Option<PgPool> {
+        let url = std::env::var("TEST_DATABASE_URL")
+            .unwrap_or_else(|_| "postgres://postgres@localhost:5432/rcommerce_scratch".to_string());
+        let pool = match sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&url)
+            .await
+        {
+            Ok(pool) => pool,
+            Err(e) => {
+                eprintln!("Skipping DB test: cannot connect to {url}: {e}");
+                return None;
+            }
+        };
+        if let Err(e) = crate::ensure_test_migrations(&pool).await {
+            eprintln!("Skipping DB test: migration failed: {e}");
+            return None;
+        }
+        Some(pool)
+    }
+
+    /// A retail promotion in force from now on `product` (an id no other test
+    /// uses, so other tests never see it), ending at `ends_at` (a run that fails
+    /// before its clean-up leaves nothing live for long); its id
+    async fn retail_promotion(
+        pool: &PgPool,
+        product: Uuid,
+        ends_at: Option<DateTime<Utc>>,
+    ) -> Uuid {
+        sqlx::query_scalar(
+            "INSERT INTO promotions (name, kind, value, scope, target_id, ends_at) \
+             VALUES ('Kept', 'percent_off', 10, 'product', $1, $2) RETURNING id",
+        )
+        .bind(product)
+        .bind(ends_at)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    fn aimed_at(promotions: &[Promotion], product: Uuid) -> Vec<Uuid> {
+        promotions
+            .iter()
+            .filter(|p| p.target_id == Some(product))
+            .map(|p| p.id)
+            .collect()
+    }
+
+    /// Retail promotions are read once per period: one added behind the cache's
+    /// back waits for the next read, a staff change (`clear`) shows at once, one
+    /// whose end has passed is left out although kept, and a zero period reads
+    /// every time
+    #[tokio::test]
+    async fn retail_promotions_are_kept_until_cleared() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let product = Uuid::new_v4();
+        let kept = RetailPromotions::new(pool.clone(), std::time::Duration::from_secs(600));
+        assert!(aimed_at(&kept.get().await.unwrap(), product).is_empty());
+
+        let in_an_hour = Utc::now() + Duration::hours(1);
+        let first = retail_promotion(&pool, product, Some(in_an_hour)).await;
+        let read = kept.get().await.unwrap();
+        assert!(aimed_at(&read, product).is_empty(), "kept from before");
+        kept.clear();
+        let read = kept.get().await.unwrap();
+        assert_eq!(aimed_at(&read, product), [first], "cleared");
+        let later = kept
+            .get_at(in_an_hour + Duration::seconds(1))
+            .await
+            .unwrap();
+        assert!(aimed_at(&later, product).is_empty(), "ended while kept");
+
+        let second = retail_promotion(&pool, product, Some(in_an_hour)).await;
+        let every_time = RetailPromotions::new(pool.clone(), std::time::Duration::ZERO);
+        let read = every_time.get().await.unwrap();
+        assert_eq!(aimed_at(&read, product), [first, second]);
+
+        sqlx::query("DELETE FROM promotions WHERE id = ANY($1)")
+            .bind([first, second].as_slice())
+            .execute(&pool)
+            .await
+            .unwrap();
     }
 }

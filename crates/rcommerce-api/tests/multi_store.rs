@@ -88,7 +88,7 @@ async fn stores_are_isolated_by_host() {
         .await
         .unwrap();
     let store_a_url = fresh_database(&admin, &server, "rc_multistore_a").await;
-    fresh_database(&admin, &server, "rc_multistore_b").await;
+    let store_b_url = fresh_database(&admin, &server, "rc_multistore_b").await;
 
     let config: Config = toml::from_str(&format!(
         r#"
@@ -235,6 +235,41 @@ secret = "store-b-secret-0123456789abcdefghijklmnopqrstu"
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Promotions belong to their store: the same product id in both stores is
+    // reduced in A only, although A is asked first and keeps its promotions
+    let product = uuid::Uuid::new_v4();
+    for (url, promoted) in [(&store_a_url, true), (&store_b_url, false)] {
+        let pool = PgPoolOptions::new()
+            .max_connections(1)
+            .connect(url.as_str())
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO products (id, title, slug, price) VALUES ($1, 'Bricks', $2, 10)")
+            .bind(product)
+            .bind(format!("bricks-{product}"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        if promoted {
+            sqlx::query(
+                "INSERT INTO promotions (name, kind, value, scope, target_id) \
+                 VALUES ('Store A only', 'percent_off', 50, 'product', $1)",
+            )
+            .bind(product)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        pool.close().await;
+    }
+    let path = format!("/api/v1/products/{product}");
+    for (host, promoted) in [("shop-a.test", true), ("shop-b.test", false)] {
+        let (status, body) = call(&mut app, host, "GET", &path, None, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let promotion = &body["product"]["promotion"];
+        assert_eq!(!promotion.is_null(), promoted, "{host}: {body}");
+    }
 
     drop(app);
     for name in ["rc_multistore_a", "rc_multistore_b"] {

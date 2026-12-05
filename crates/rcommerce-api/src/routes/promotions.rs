@@ -3,6 +3,8 @@
 //! `promotion_service` for the kinds, conditions and how they add up.
 //! `POST /admin/promotions/preview?exclude=<id>` shows what a draft would do
 //! (`promotion_preview`); it saves nothing, so reading promotions is enough.
+//! Every change clears the store's copy of the retail promotions, so listings
+//! and product pages show it at once.
 
 use axum::{
     extract::{Path, Query, State},
@@ -66,6 +68,7 @@ async fn create(
     Json(new): Json<NewPromotion>,
 ) -> Result<(axum::http::StatusCode, Json<Promotion>), Error> {
     let promotion = service(&state).save(None, new).await?;
+    state.retail_promotions.clear();
     Ok((axum::http::StatusCode::CREATED, Json(promotion)))
 }
 
@@ -81,7 +84,9 @@ async fn replace(
     Path(id): Path<Uuid>,
     Json(new): Json<NewPromotion>,
 ) -> Result<Json<Promotion>, Error> {
-    Ok(Json(service(&state).save(Some(id), new).await?))
+    let promotion = service(&state).save(Some(id), new).await?;
+    state.retail_promotions.clear();
+    Ok(Json(promotion))
 }
 
 async fn remove(
@@ -89,6 +94,7 @@ async fn remove(
     Path(id): Path<Uuid>,
 ) -> Result<axum::http::StatusCode, Error> {
     service(&state).delete(id).await?;
+    state.retail_promotions.clear();
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
 
@@ -102,7 +108,9 @@ async fn set_active(
     Path(id): Path<Uuid>,
     Json(body): Json<Active>,
 ) -> Result<Json<Promotion>, Error> {
-    Ok(Json(service(&state).set_active(id, body.active).await?))
+    let promotion = service(&state).set_active(id, body.active).await?;
+    state.retail_promotions.clear();
+    Ok(Json(promotion))
 }
 
 /// Staff routes (the staff middleware checks the `coupons` resource)
