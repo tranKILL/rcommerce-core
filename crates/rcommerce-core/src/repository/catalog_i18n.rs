@@ -736,4 +736,38 @@ mod tests {
             .await
             .unwrap();
     }
+
+    /// Every one-word search first looks for a product with that reference: the
+    /// lookup must read an index of product and variant SKUs, never every row
+    #[tokio::test]
+    async fn sku_search_reads_an_index() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("SET LOCAL enable_seqscan = off")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let plan: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN {}",
+            super::SEARCH_SKU
+        )))
+        .bind("P000123")
+        .bind(None::<&str>)
+        .bind(None::<uuid::Uuid>)
+        .bind(24_i64)
+        .bind(0_i64)
+        .fetch_all(&mut *tx)
+        .await
+        .unwrap();
+        // Without such an index the planner walks a whole index (or table) and
+        // filters each row: the SKU must be the index condition, for both tables
+        let plan = plan.join("\n");
+        let by_sku = plan
+            .lines()
+            .filter(|l| l.contains("Index Cond") && l.contains("lower((sku)"))
+            .count();
+        assert_eq!(by_sku, 2, "products and variants looked up by SKU:\n{plan}");
+    }
 }

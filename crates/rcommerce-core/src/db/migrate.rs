@@ -389,6 +389,11 @@ impl Migrator {
                 "sign_in_attempts",
                 include_str!("../../migrations/058_sign_in_attempts.sql"),
             ),
+            (
+                59,
+                "sku_lookup_indexes",
+                include_str!("../../migrations/059_sku_lookup_indexes.sql"),
+            ),
         ];
 
         for (version, name, sql) in migrations {
