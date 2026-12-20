@@ -124,11 +124,15 @@ const LEVEL_SORTS: SortColumns = &[
 ];
 
 impl LevelFilter {
-    /// (limit, offset), 50 per page by default, at most 200
-    fn window(&self) -> (i64, i64) {
+    /// (limit, offset), 50 per page by default, at most 200; a page whose
+    /// offset does not fit is refused
+    fn window(&self) -> Result<(i64, i64)> {
         let per_page = self.per_page.unwrap_or(50).clamp(1, 200);
         let page = self.page.unwrap_or(1).max(1);
-        (per_page, (page - 1) * per_page)
+        let offset = (page - 1)
+            .checked_mul(per_page)
+            .ok_or_else(|| Error::validation("page is too large"))?;
+        Ok((per_page, offset))
     }
 }
 
@@ -152,7 +156,7 @@ const LEVEL_FROM: &str = "FROM inventory_levels lv \
 /// A page of stock levels (by product title, then location, unless sorted
 /// otherwise) and the total number of matching rows
 pub async fn list_levels(pool: &PgPool, filter: &LevelFilter) -> Result<(Vec<StockLevelRow>, i64)> {
-    let (limit, offset) = filter.window();
+    let (limit, offset) = filter.window()?;
     let q = filter.q.as_deref().map(str::trim).filter(|q| !q.is_empty());
     let order = order_by(
         filter.sort.as_deref(),
@@ -716,7 +720,19 @@ mod tests {
             per_page: Some(500),
             ..Default::default()
         };
-        assert_eq!(filter.window(), (200, 400));
-        assert_eq!(LevelFilter::default().window(), (50, 0));
+        assert_eq!(filter.window().unwrap(), (200, 400));
+        assert_eq!(LevelFilter::default().window().unwrap(), (50, 0));
+    }
+
+    #[test]
+    fn a_page_past_any_offset_is_refused() {
+        // found by the Creusot pilot: (page - 1) * per_page wrapped to a
+        // negative OFFSET, which PostgreSQL refuses (a 500)
+        let filter = LevelFilter {
+            page: Some(i64::MAX),
+            per_page: Some(200),
+            ..Default::default()
+        };
+        assert!(filter.window().is_err());
     }
 }
