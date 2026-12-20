@@ -17,8 +17,6 @@ use super::order::{order_summary, ORDER_COLUMNS};
 use crate::middleware::{staff_access::staff_can, JwtAuth};
 use crate::state::AppState;
 
-const DEFAULT_PER_PAGE: i64 = 50;
-const MAX_PER_PAGE: i64 = 100;
 const ORDER_STATUSES: [&str; 7] = [
     "pending",
     "confirmed",
@@ -144,7 +142,6 @@ fn push_filters(
     };
 }
 
-/// Number of articles of each order, in one query
 /// The lines of several orders, in one query
 async fn order_lines(
     state: &AppState,
@@ -170,6 +167,7 @@ async fn order_lines(
                 quantity: item.quantity,
                 price: item.price,
                 total: item.total,
+                is_bundle_component: item.is_bundle_component == Some(true),
             });
     }
     Ok(lines)
@@ -187,7 +185,15 @@ pub(crate) async fn summaries(
         .map(|o| {
             let items = lines.remove(&o.id).unwrap_or_default();
             let mut summary = order_summary(o);
-            summary.item_count = Some(items.iter().map(|i| i64::from(i.quantity)).sum());
+            // Articles the customer bought: bundle component lines are part
+            // of their bundle's line, as on the order page and invoice
+            summary.item_count = Some(
+                items
+                    .iter()
+                    .filter(|i| !i.is_bundle_component)
+                    .map(|i| i64::from(i.quantity))
+                    .sum(),
+            );
             summary.items = items;
             summary
         })
@@ -206,11 +212,7 @@ pub async fn list_orders(
     let customer = (!all).then_some(auth.customer_id);
     let status = status_filter(query.status.as_deref())?;
     let order = order_by(query.sort.as_deref(), ORDER_SORTS, "-date", "id")?;
-    let per_page = query
-        .per_page
-        .unwrap_or(DEFAULT_PER_PAGE)
-        .clamp(1, MAX_PER_PAGE);
-    let page = query.page.unwrap_or(1).max(1);
+    let (page, per_page, offset) = super::staff_lists::paging(query.page, query.per_page)?;
 
     let mut count = QueryBuilder::new("SELECT COUNT(*) FROM orders");
     push_filters(&mut count, customer, status, &query);
@@ -225,7 +227,7 @@ pub async fn list_orders(
         .push(format!(" ORDER BY {order} LIMIT "))
         .push_bind(per_page)
         .push(" OFFSET ")
-        .push_bind((page - 1) * per_page);
+        .push_bind(offset);
     let orders = summaries(
         &state,
         select.build_query_as().fetch_all(state.db.pool()).await?,

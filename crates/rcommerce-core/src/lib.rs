@@ -1,10 +1,31 @@
+// Copyright (C) 2026 PDG Global Limited (Hong Kong)
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// This file is part of rCommerce.
+//
+// rCommerce is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published
+// by the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// rCommerce is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with rCommerce.  If not, see <https://www.gnu.org/licenses/>.
+
 pub mod accounting;
 pub mod cache;
 pub mod catalogue;
 pub mod common;
 pub mod config;
 pub mod db;
+pub mod disposable_email;
+pub mod email_address;
 pub mod error;
+pub mod html_sanitize;
 pub mod import;
 pub mod inventory;
 pub mod invoice;
@@ -27,6 +48,7 @@ pub mod shipping;
 pub mod stores;
 pub mod tax;
 pub mod traits;
+pub mod turnstile;
 pub mod websocket;
 
 // Re-export commonly used types
@@ -34,7 +56,7 @@ pub use config::{
     BrandingConfig, Config, DunningConfig, DunningEmailTemplates, GatewayDunningConfig,
     OrdersConfig,
 };
-pub use db::migrate::{auto_migrate, ensure_test_migrations, DbStatus, Migrator};
+pub use db::migrate::{auto_migrate, ensure_test_migrations, skip_db_test, DbStatus, Migrator};
 pub use error::{Error, Result};
 pub use inventory::{
     InventoryConfig, InventoryLevel, InventoryLocation, InventoryService, LocationInventory,

@@ -1,3 +1,21 @@
+// Copyright (C) 2026 PDG Global Limited (Hong Kong)
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// This file is part of rCommerce.
+//
+// rCommerce is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published
+// by the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// rCommerce is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with rCommerce.  If not, see <https://www.gnu.org/licenses/>.
+
 use axum::{
     body::Body,
     http::{header, Request, StatusCode},
@@ -33,6 +51,7 @@ use rcommerce_core::payment::gateways::alipay_agnostic::AliPayAgnosticGateway;
 use rcommerce_core::payment::gateways::stripe::StripeGateway;
 use rcommerce_core::payment::gateways::stripe_agnostic::StripeAgnosticGateway;
 use rcommerce_core::payment::gateways::wechatpay_agnostic::WeChatPayAgnosticGateway;
+#[cfg(feature = "mock-gateway")]
 use rcommerce_core::payment::gateways::MockPaymentGateway;
 use rcommerce_core::repository::{
     create_pool, CustomerRepository, Database, PgCartRepository, PgCouponRepository,
@@ -654,6 +673,28 @@ fn validate_enabled_gateway_webhook_secrets(
     Ok(())
 }
 
+/// Whether this build includes the mock payment gateway. It is compiled in
+/// only with the `mock-gateway` cargo feature (development and test tooling);
+/// a release build with default features cannot register it.
+const MOCK_GATEWAY_AVAILABLE: bool = cfg!(feature = "mock-gateway");
+
+const MOCK_GATEWAY_UNAVAILABLE: &str = "the mock payment gateway is not included in this build \
+     (it requires the `mock-gateway` cargo feature, which is for development and test tooling \
+     only); set payment.test_mode = false and select a real default gateway";
+
+/// `payment.test_mode = true` registers the mock gateway, so it is only valid
+/// in a build that contains it. Checked before anything else at startup.
+fn validate_test_mode(config: &Config, mock_available: bool) -> Result<()> {
+    if config.payment.test_mode && !mock_available {
+        return Err(rcommerce_core::Error::Config(format!(
+            "payment.test_mode = true is not supported by this build: {}",
+            MOCK_GATEWAY_UNAVAILABLE
+        )));
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
 enum LegacyGatewaySelection {
     Mock,
     Stripe {
@@ -671,7 +712,18 @@ fn resolve_legacy_gateway(
     config: &Config,
     credentials: &PaymentCredentials,
 ) -> Result<LegacyGatewaySelection> {
+    resolve_legacy_gateway_with(config, credentials, MOCK_GATEWAY_AVAILABLE)
+}
+
+fn resolve_legacy_gateway_with(
+    config: &Config,
+    credentials: &PaymentCredentials,
+    mock_available: bool,
+) -> Result<LegacyGatewaySelection> {
     match config.payment.default_gateway.as_str() {
+        "mock" if !mock_available => Err(rcommerce_core::Error::Config(
+            MOCK_GATEWAY_UNAVAILABLE.to_string(),
+        )),
         "mock" if config.payment.test_mode => Ok(LegacyGatewaySelection::Mock),
         "mock" => Err(rcommerce_core::Error::Config(
             "The mock payment gateway requires payment.test_mode = true".to_string(),
@@ -718,7 +770,8 @@ fn resolve_legacy_gateway(
             })
         }
         selected => Err(rcommerce_core::Error::Config(format!(
-            "Unsupported checkout gateway '{}'; select mock (test mode), stripe, or airwallex",
+            "Unsupported checkout gateway '{}'; select stripe or airwallex \
+             (or mock with test_mode = true in a build with the mock-gateway feature)",
             selected
         ))),
     }
@@ -726,9 +779,16 @@ fn resolve_legacy_gateway(
 
 fn build_legacy_gateway(
     selection: &LegacyGatewaySelection,
-) -> Box<dyn rcommerce_core::payment::PaymentGateway> {
-    match selection {
+) -> Result<Box<dyn rcommerce_core::payment::PaymentGateway>> {
+    Ok(match selection {
+        #[cfg(feature = "mock-gateway")]
         LegacyGatewaySelection::Mock => Box::new(MockPaymentGateway::new()),
+        #[cfg(not(feature = "mock-gateway"))]
+        LegacyGatewaySelection::Mock => {
+            return Err(rcommerce_core::Error::Config(
+                MOCK_GATEWAY_UNAVAILABLE.to_string(),
+            ))
+        }
         LegacyGatewaySelection::Stripe {
             secret_key,
             webhook_secret,
@@ -745,8 +805,22 @@ fn build_legacy_gateway(
             api_key.clone(),
             webhook_secret.clone(),
         )),
+    })
+}
+
+/// Register the mock gateway when `payment.test_mode` asks for it. Only a
+/// build with the `mock-gateway` feature contains the gateway; elsewhere
+/// `validate_test_mode` has already refused such a configuration.
+#[cfg(feature = "mock-gateway")]
+fn register_mock_gateway(payment_service: &mut PaymentService, config: &Config) {
+    if config.payment.test_mode {
+        payment_service.register_gateway("mock".to_string(), Box::new(MockPaymentGateway::new()));
+        warn!("Mock payment gateway enabled (test mode)");
     }
 }
+
+#[cfg(not(feature = "mock-gateway"))]
+fn register_mock_gateway(_payment_service: &mut PaymentService, _config: &Config) {}
 
 fn refund_gateway(
     gateway: &str,
@@ -754,6 +828,7 @@ fn refund_gateway(
     credentials: &PaymentCredentials,
 ) -> Option<Arc<dyn rcommerce_core::payment::PaymentGateway>> {
     match gateway {
+        #[cfg(feature = "mock-gateway")]
         "mock" if config.payment.test_mode => Some(Arc::new(MockPaymentGateway::new())),
         "stripe" if config.payment.stripe.enabled => Some(Arc::new(StripeGateway::new(
             credentials.stripe_secret_key.clone()?,
@@ -768,8 +843,29 @@ fn refund_gateway(
     }
 }
 
+/// Browser admin sessions (`admin.origin`, upstream's cookie sign-in for an
+/// admin app on its own origin) do not yet go through this branch's sign-in
+/// protection: the account's own second factors (authenticator app,
+/// passkeys, recovery codes), the suspicious sign-in checks, and the events
+/// that end every session ("this wasn't me", signing out everywhere else, a
+/// second factor reset). Until they do, a server with `admin.origin` set
+/// refuses to start; the back office signs in with bearer tokens.
+fn validate_admin_cookie_sessions(config: &Config) -> Result<()> {
+    match config.admin.origin {
+        Some(_) => Err(rcommerce_core::Error::Config(
+            "admin.origin is set, but browser admin sessions are not supported by this build: \
+             they would skip the account's second factor, the suspicious sign-in checks and \
+             session revocation. Leave admin.origin unset; the back office uses bearer tokens."
+                .to_string(),
+        )),
+        None => Ok(()),
+    }
+}
+
 /// Create application state
 async fn create_app_state(config: &Config) -> Result<AppState> {
+    validate_test_mode(config, MOCK_GATEWAY_AVAILABLE)?;
+    validate_admin_cookie_sessions(config)?;
     let payment_credentials = PaymentCredentials::resolve(config);
     validate_enabled_gateway_webhook_secrets(config, &payment_credentials)?;
     let legacy_gateway_selection = resolve_legacy_gateway(config, &payment_credentials)?;
@@ -819,11 +915,7 @@ async fn create_app_state(config: &Config) -> Result<AppState> {
     let default_gateway = config.payment.default_gateway.clone();
     let mut payment_service = PaymentService::new(default_gateway);
 
-    if config.payment.test_mode {
-        let mock_gateway = Box::new(MockPaymentGateway::new());
-        payment_service.register_gateway("mock".to_string(), mock_gateway);
-        warn!("Mock payment gateway enabled (test mode)");
-    }
+    register_mock_gateway(&mut payment_service, config);
 
     // Register Stripe gateway if enabled and API key is available
     if config.payment.stripe.enabled {
@@ -976,7 +1068,7 @@ async fn create_app_state(config: &Config) -> Result<AppState> {
     let inventory_service = InventoryService::new(db.clone(), inventory_config);
     let event_dispatcher = OrderEventDispatcher::new();
 
-    let order_payment_gateway = build_legacy_gateway(&legacy_gateway_selection);
+    let order_payment_gateway = build_legacy_gateway(&legacy_gateway_selection)?;
     let refund_config = config.clone();
     let refund_credentials = payment_credentials.clone();
     let order_service = Arc::new(
@@ -1020,7 +1112,7 @@ async fn create_app_state(config: &Config) -> Result<AppState> {
         ..CheckoutConfig::default()
     };
     let checkout_payment_gateway: Arc<dyn rcommerce_core::payment::PaymentGateway> =
-        Arc::from(build_legacy_gateway(&legacy_gateway_selection));
+        Arc::from(build_legacy_gateway(&legacy_gateway_selection)?);
     let checkout_service = Arc::new(
         CheckoutService::with_coupon_service(
             cart_service.clone(),
@@ -1130,7 +1222,18 @@ async fn create_app_state(config: &Config) -> Result<AppState> {
         config.default_currency.clone(),
         Some(config.payment.airwallex.clone()),
     )
-    .with_rate_limiting(config.rate_limiting.clone());
+    .with_rate_limiting(config.rate_limiting.clone())
+    .with_payment_test_mode(config.payment.test_mode)
+    .with_disposable_email(config.disposable_email.clone())
+    .with_turnstile(config.turnstile.clone())
+    .with_admin(config.admin.clone());
+    match config.admin.normalized_origin() {
+        Some(origin) => info!("Cookie admin sessions enabled for origin {}", origin),
+        None => warn!(
+            "Cookie admin sessions are disabled until admin.origin is set \
+             (bearer tokens and API keys are unaffected)"
+        ),
+    }
     let mut app_state = AppState::new(params).await;
     app_state.catalog_search = init_catalog_search(config, &app_state.db)?;
     if let Some(store) = &config.store {
@@ -1736,7 +1839,11 @@ fn send_renewal_confirmation_emails(
 }
 
 /// Build the main API router
-fn build_router(
+///
+/// `pub` for integration tests that need the real layer order; not part of
+/// the supported API surface.
+#[doc(hidden)]
+pub fn build_router(
     app_state: AppState,
     tls_config: Option<TlsConfig>,
     cors_config: &CorsConfig,
@@ -1750,7 +1857,6 @@ fn build_router(
         .route("/health", get(health_check))
         .route("/", get(root))
         .nest("/api/v1", api_routes(app_state.clone()))
-        .layer(cors)
         .layer(TraceLayer::new_for_http());
 
     // Mount WooCommerce compatibility layer
@@ -1789,6 +1895,12 @@ fn build_router(
         crate::middleware::client_ip_middleware,
     ));
 
+    // CORS wraps everything, including the limiter: a 429 from the rate
+    // limiter (or any other early refusal) must still carry the CORS
+    // headers, or a cross-origin storefront sees a CORS failure instead of
+    // the real status.
+    app = app.layer(cors);
+
     app.with_state(app_state)
 }
 
@@ -1813,6 +1925,7 @@ fn spawn_state_cleanup(app_state: &AppState) {
     let login_throttle = app_state.login_throttle.clone();
     let auth_limiter = app_state.auth_rate_limiter.clone();
     let contact_limiter = app_state.contact_rate_limiter.clone();
+    let cart_limiter = app_state.cart_rate_limiter.clone();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(300));
         loop {
@@ -1820,6 +1933,7 @@ fn spawn_state_cleanup(app_state: &AppState) {
             login_throttle.cleanup();
             auth_limiter.cleanup().await;
             contact_limiter.cleanup().await;
+            cart_limiter.cleanup().await;
         }
     });
 }
@@ -1858,10 +1972,7 @@ fn log_routes(config: &Config) {
     info!("  POST /api/v1/newsletter/subscribe - Subscribe to newsletter");
     info!("  GET  /api/v1/coupons              - List coupons");
     info!("  POST /api/v1/coupons              - Create coupon");
-    info!("  POST /api/v1/payments/methods     - Get payment methods");
-    info!("  POST /api/v1/payments             - Create payment");
-    info!("  GET  /api/v1/payments/{{id}}         - Get payment status");
-    info!("  POST /api/v1/payments/{{id}}/complete - Complete payment");
+    info!("  GET  /api/v1/payments/{{id}}      - Get payment status");
     info!("  POST /api/v1/payments/{{id}}/refund  - Refund payment");
     info!("  GET  /api/v1/admin/statistics/dashboard - Dashboard stats (admin)");
     info!("  GET  /api/v1/admin/statistics/sales     - Sales statistics (admin)");
@@ -2011,6 +2122,10 @@ pub fn api_routes(app_state: AppState) -> Router<AppState> {
             crate::routes::accounting::accounting_auth_middleware,
         ));
 
+    // Browser admin sign-in and session (cookie; the routes authenticate
+    // the cookie themselves, sign-in is public).
+    let admin_session_routes = crate::routes::admin_session_router();
+
     // Admin routes (admin auth required).
     // Note: admin_router() and the other admin routers already carry the
     // "/admin" prefix in their route paths, so they are merged (not nested).
@@ -2050,6 +2165,7 @@ pub fn api_routes(app_state: AppState) -> Router<AppState> {
         .merge(protected_routes)
         .merge(accounting_routes)
         .merge(admin_routes)
+        .merge(admin_session_routes)
         .route_layer(middleware::from_fn_with_state(
             app_state,
             crate::middleware::client_ip_middleware,
@@ -2072,6 +2188,62 @@ async fn root() -> axum::Json<serde_json::Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The `access-control-allow-origin` and `-headers` answers to a
+    /// preflight from `origin` for an authenticated POST
+    async fn preflight(config: &CorsConfig, origin: &str) -> (Option<String>, Option<String>) {
+        use tower::Service;
+        let mut app = Router::new()
+            .route("/x", axum::routing::post(|| async { "ok" }))
+            .layer(build_cors_layer(config));
+        let request = axum::http::Request::builder()
+            .method("OPTIONS")
+            .uri("/x")
+            .header("origin", origin)
+            .header("access-control-request-method", "POST")
+            .header(
+                "access-control-request-headers",
+                "authorization,content-type",
+            )
+            .body(axum::body::Body::empty())
+            .unwrap();
+        // A Router is always ready, so it can be called directly
+        let response = app.call(request).await.unwrap();
+        let header = |name: &str| {
+            response
+                .headers()
+                .get(name)
+                .map(|v| v.to_str().unwrap().to_ascii_lowercase())
+        };
+        (
+            header("access-control-allow-origin"),
+            header("access-control-allow-headers"),
+        )
+    }
+
+    #[tokio::test]
+    async fn cors_preflight_allows_the_configured_origin_with_a_token() {
+        let config: CorsConfig = serde_json::from_value(serde_json::json!({
+            "allowed_origins": ["https://shop.example.com"]
+        }))
+        .unwrap();
+        let (origin, headers) = preflight(&config, "https://shop.example.com").await;
+        assert_eq!(origin.as_deref(), Some("https://shop.example.com"));
+        assert!(headers.unwrap_or_default().contains("authorization"));
+
+        let (origin, _) = preflight(&config, "https://evil.example.com").await;
+        assert_eq!(origin, None);
+    }
+
+    #[tokio::test]
+    async fn disabled_cors_allows_no_origin() {
+        let config = CorsConfig {
+            enabled: false,
+            ..CorsConfig::default()
+        };
+        let (origin, _) = preflight(&config, "http://localhost:3000").await;
+        assert_eq!(origin, None);
+    }
 
     fn real_credentials() -> PaymentCredentials {
         PaymentCredentials {
@@ -2144,62 +2316,6 @@ mod tests {
         assert_eq!(forged.status(), StatusCode::NOT_FOUND);
     }
 
-    /// The `access-control-allow-origin` and `-headers` answers to a
-    /// preflight from `origin` for an authenticated POST
-    async fn preflight(config: &CorsConfig, origin: &str) -> (Option<String>, Option<String>) {
-        use tower::Service;
-        let mut app = Router::new()
-            .route("/x", axum::routing::post(|| async { "ok" }))
-            .layer(build_cors_layer(config));
-        let request = axum::http::Request::builder()
-            .method("OPTIONS")
-            .uri("/x")
-            .header("origin", origin)
-            .header("access-control-request-method", "POST")
-            .header(
-                "access-control-request-headers",
-                "authorization,content-type",
-            )
-            .body(axum::body::Body::empty())
-            .unwrap();
-        // A Router is always ready, so it can be called directly
-        let response = app.call(request).await.unwrap();
-        let header = |name: &str| {
-            response
-                .headers()
-                .get(name)
-                .map(|v| v.to_str().unwrap().to_ascii_lowercase())
-        };
-        (
-            header("access-control-allow-origin"),
-            header("access-control-allow-headers"),
-        )
-    }
-
-    #[tokio::test]
-    async fn cors_preflight_allows_the_configured_origin_with_a_token() {
-        let config: CorsConfig = serde_json::from_value(serde_json::json!({
-            "allowed_origins": ["https://shop.example.com"]
-        }))
-        .unwrap();
-        let (origin, headers) = preflight(&config, "https://shop.example.com").await;
-        assert_eq!(origin.as_deref(), Some("https://shop.example.com"));
-        assert!(headers.unwrap_or_default().contains("authorization"));
-
-        let (origin, _) = preflight(&config, "https://evil.example.com").await;
-        assert_eq!(origin, None);
-    }
-
-    #[tokio::test]
-    async fn disabled_cors_allows_no_origin() {
-        let config = CorsConfig {
-            enabled: false,
-            ..CorsConfig::default()
-        };
-        let (origin, _) = preflight(&config, "http://localhost:3000").await;
-        assert_eq!(origin, None);
-    }
-
     #[tokio::test]
     async fn test_health_check() {
         let response = health_check().await;
@@ -2207,16 +2323,53 @@ mod tests {
     }
 
     #[test]
+    fn admin_cookie_sessions_are_refused_at_startup() {
+        let mut config = Config::default();
+        assert!(validate_admin_cookie_sessions(&config).is_ok());
+        config.admin.origin = Some("https://admin.example.com".to_string());
+        let error = validate_admin_cookie_sessions(&config).unwrap_err();
+        assert!(error.to_string().contains("admin.origin"), "{error}");
+    }
+
+    #[test]
     fn mock_gateway_requires_explicit_test_mode() {
         let mut config = Config::default();
         let credentials = PaymentCredentials::default();
-        assert!(resolve_legacy_gateway(&config, &credentials).is_err());
+        assert!(resolve_legacy_gateway_with(&config, &credentials, true).is_err());
 
         config.payment.test_mode = true;
+        assert!(validate_test_mode(&config, true).is_ok());
         assert!(validate_enabled_gateway_webhook_secrets(&config, &credentials).is_ok());
         assert!(matches!(
-            resolve_legacy_gateway(&config, &credentials),
+            resolve_legacy_gateway_with(&config, &credentials, true),
             Ok(LegacyGatewaySelection::Mock)
+        ));
+    }
+
+    #[test]
+    fn builds_without_the_mock_gateway_refuse_test_mode_and_mock_selection() {
+        let mut config = Config::default();
+        let credentials = PaymentCredentials::default();
+        assert!(validate_test_mode(&config, false).is_ok());
+
+        // Selecting mock is refused even before test_mode is considered.
+        let error = resolve_legacy_gateway_with(&config, &credentials, false).unwrap_err();
+        assert!(error.to_string().contains("mock-gateway"));
+
+        config.payment.test_mode = true;
+        let error = validate_test_mode(&config, false).unwrap_err();
+        assert!(error.to_string().contains("payment.test_mode"));
+        assert!(error.to_string().contains("mock-gateway"));
+        let error = resolve_legacy_gateway_with(&config, &credentials, false).unwrap_err();
+        assert!(error.to_string().contains("mock-gateway"));
+
+        // A real gateway is unaffected by the flag.
+        config.payment.test_mode = false;
+        config.payment.stripe.enabled = true;
+        config.payment.default_gateway = "stripe".to_string();
+        assert!(matches!(
+            resolve_legacy_gateway_with(&config, &real_credentials(), false),
+            Ok(LegacyGatewaySelection::Stripe { .. })
         ));
     }
 

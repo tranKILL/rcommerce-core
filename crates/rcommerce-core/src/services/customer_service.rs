@@ -1,3 +1,21 @@
+// Copyright (C) 2026 PDG Global Limited (Hong Kong)
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// This file is part of rCommerce.
+//
+// rCommerce is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published
+// by the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// rCommerce is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with rCommerce.  If not, see <https://www.gnu.org/licenses/>.
+
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -69,11 +87,24 @@ impl CustomerService {
         self.repository.find_by_email(email).await
     }
 
-    /// Update password hash (for password rehashing after migration)
-    pub async fn update_password_hash(&self, id: Uuid, password_hash: &str) -> Result<()> {
+    /// Transactional password change/reset: hash + `password_changed_at`
+    /// commit together with the session revocation.
+    pub async fn update_password_hash_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        id: Uuid,
+        password_hash: &str,
+    ) -> Result<()> {
         self.repository
-            .update_password_hash(id, password_hash)
+            .update_password_hash_tx(tx, id, password_hash)
             .await
+    }
+
+    /// Upgrade a legacy hash format at login WITHOUT stamping
+    /// `password_changed_at`: the password did not change, so other devices
+    /// keep their sessions.
+    pub async fn rehash_password(&self, id: Uuid, password_hash: &str) -> Result<()> {
+        self.repository.rehash_password(id, password_hash).await
     }
 
     /// Update email verification status
@@ -124,7 +155,8 @@ impl CustomerService {
         let all_customers = self.repository.list().await?;
         let total = all_customers.len() as i64;
 
-        let start = pagination.offset() as usize;
+        // A page past the end yields an empty page, never a slice panic.
+        let start = (pagination.offset() as usize).min(all_customers.len());
         let end = (start + pagination.limit() as usize).min(all_customers.len());
 
         let customers = all_customers[start..end].to_vec();

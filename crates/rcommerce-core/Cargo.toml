@@ -68,7 +68,14 @@ hex = { workspace = true }
 hmac = { workspace = true }
 rand = { workspace = true }
 base64 = { workspace = true }
+# Admin two-factor sign-in (services/admin_two_factor.rs): AES-256-GCM for
+# secrets at rest and HMAC-SHA1 for TOTP (ring, already the TLS provider),
+# RFC 4648 base32 for authenticator secrets, constant-time comparison
+ring = "0.17"
+data-encoding = "2"
+subtle = "2"
 rsa = { version = "0.10", features = ["pkcs1v15"] }
+pkcs8 = { version = "0.11", features = ["pem"] }
 
 # System monitoring
 sysinfo = { workspace = true }
@@ -119,8 +126,11 @@ handlebars = { workspace = true }
 # LRU Cache support  
 lru = "0.19"
 
-# PDF generation (invoices)
-printpdf = { version = "0.13", default-features = false, features = ["images"] }
+# PDF generation (invoices). Exact pin (#139): the text_layout feature pulls
+# azul-layout (~900k-line GUI framework, telemetry module compiled but never
+# called on the invoice path); an exact version keeps that tree from drifting
+# unnoticed. Superseded by the Typst invoice move (#138) when it lands.
+printpdf = { version = "=0.13.1", default-features = false, features = ["images", "text_layout"] }
 # Logos: decoded, shrunk and compressed for documents
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 # Article HTML cleaned on save (allowed tags and attributes only)
@@ -140,3 +150,6 @@ tempfile = "3.8"
 [features]
 default = []
 integration-tests = []
+# Compiles the in-memory mock payment gateway. Development and test tooling
+# only; release builds with default features do not contain it.
+mock-gateway = []

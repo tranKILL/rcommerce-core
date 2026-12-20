@@ -1,3 +1,21 @@
+// Copyright (C) 2026 PDG Global Limited (Hong Kong)
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// This file is part of rCommerce.
+//
+// rCommerce is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published
+// by the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// rCommerce is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with rCommerce.  If not, see <https://www.gnu.org/licenses/>.
+
 //! Email notification channel implementation
 //!
 //! This module provides email sending capabilities using SMTP.
@@ -354,6 +372,15 @@ impl EmailChannel {
         config: &PostmarkConfig,
     ) -> Result<()> {
         use serde_json::json;
+
+        // Recipient must be a single address; anything else would let a
+        // crafted value inject extra recipients into the provider call.
+        if !crate::email_address::is_valid_email(&notification.recipient) {
+            return Err(crate::Error::validation(format!(
+                "Invalid notification recipient: {}",
+                notification.recipient
+            )));
+        }
 
         let from = format!("{} <{}>", config.from_name, config.from_address);
 

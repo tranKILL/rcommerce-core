@@ -1,3 +1,21 @@
+// Copyright (C) 2026 PDG Global Limited (Hong Kong)
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// This file is part of rCommerce.
+//
+// rCommerce is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published
+// by the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// rCommerce is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with rCommerce.  If not, see <https://www.gnu.org/licenses/>.
+
 //! Airwallex payment gateway implementation
 //!
 //! Airwallex is a global financial platform that offers multi-currency
@@ -531,7 +549,8 @@ impl PaymentGateway for AirwallexGateway {
         })?;
 
         // Verify webhook signature using HMAC-SHA256
-        use hmac::{Hmac, KeyInit, Mac};
+        use hmac::KeyInit;
+        use hmac::{Hmac, Mac};
         use sha2::Sha256;
 
         type HmacSha256 = Hmac<Sha256>;
@@ -876,6 +895,31 @@ mod tests {
             .handle_webhook(tampered.as_bytes(), &signature)
             .await;
         assert!(result.is_err(), "tampered body must fail verification");
+    }
+
+    /// Known-answer pin: the recorded signature for this exact
+    /// (secret, timestamp, body) triple must verify after the hmac 0.13
+    /// upgrade — not a signature recomputed by the same code path.
+    #[tokio::test]
+    async fn test_webhook_accepts_recorded_pre_upgrade_signature() {
+        let gateway = test_gateway();
+        let timestamp = "1712345678000";
+        let body = r#"{"name":"payment_intent.succeeded","data":{"object":{"id":"int_xxx","status":"SUCCEEDED"}}}"#;
+        // Recorded with hmac 0.12 (and matches an independent HMAC-SHA256
+        // of timestamp || body): hex below must keep verifying
+        let recorded = "296d2a4372fb99957e0c7e0eaea67cf63141a74b2fe38bfe57dd96243a98735e";
+        assert_eq!(
+            airwallex_signature("test_webhook_secret", timestamp, body.as_bytes()),
+            recorded,
+            "the HMAC output itself changed"
+        );
+        let composite = format!("{}.{}", timestamp, recorded);
+        let result = gateway.handle_webhook(body.as_bytes(), &composite).await;
+        assert!(
+            result.is_ok(),
+            "a recorded pre-upgrade webhook signature must verify: {:?}",
+            result.err()
+        );
     }
 
     #[tokio::test]

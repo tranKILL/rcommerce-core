@@ -1,3 +1,21 @@
+// Copyright (C) 2026 PDG Global Limited (Hong Kong)
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// This file is part of rCommerce.
+//
+// rCommerce is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published
+// by the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// rCommerce is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with rCommerce.  If not, see <https://www.gnu.org/licenses/>.
+
 //! Bundle Product Service
 //!
 //! Handles bundle product component management, pricing calculations, and cart expansion.
@@ -140,7 +158,8 @@ impl BundleService {
             param_count + 2
         );
 
-        let mut query_builder = sqlx::query_as::<_, BundleComponent>(sqlx::AssertSqlSafe(query));
+        let mut query_builder =
+            sqlx::query_as::<_, BundleComponent>(sqlx::AssertSqlSafe(query.as_str()));
 
         if let Some(quantity) = request.quantity {
             query_builder = query_builder.bind(quantity);
@@ -282,6 +301,7 @@ impl BundleService {
                 bundle_pricing_strategy: row.try_get("bundle_pricing_strategy")?,
                 bundle_discount_percentage: row.try_get("bundle_discount_percentage")?,
                 gtin: row.try_get("gtin")?,
+                pack_size: row.try_get("pack_size").unwrap_or(1),
             };
 
             components.push(BundleComponentWithProduct {
@@ -480,6 +500,45 @@ impl BundleService {
         }
 
         Ok(stock)
+    }
+
+    /// Whether each bundle can actually be added to the cart right now:
+    /// every component has at least its per-bundle quantity on its
+    /// NULL-variant `inventory_levels` rows — the same source and rule the
+    /// atomic cart mutation enforces (`ensure_stock` per component line,
+    /// which checks all components, optional ones included, and refuses
+    /// non-positive component quantities). This is the public in-stock
+    /// flag; exact counts stay internal. Bundles with no components are
+    /// absent from the map (the cart refuses those too).
+    pub async fn purchasable_many(
+        &self,
+        bundle_ids: &[Uuid],
+    ) -> Result<std::collections::HashMap<Uuid, bool>> {
+        if bundle_ids.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
+
+        let rows: Vec<(Uuid, bool)> = sqlx::query_as(
+            r#"
+            SELECT bc.bundle_product_id,
+                   BOOL_AND(bc.quantity > 0 AND COALESCE(l.available, 0) >= bc.quantity)
+                       AS purchasable
+            FROM bundle_components bc
+            LEFT JOIN (
+                SELECT product_id, SUM(available_quantity) AS available
+                FROM inventory_levels
+                WHERE variant_id IS NULL
+                GROUP BY product_id
+            ) l ON l.product_id = bc.component_product_id
+            WHERE bc.bundle_product_id = ANY($1)
+            GROUP BY bc.bundle_product_id
+            "#,
+        )
+        .bind(bundle_ids)
+        .fetch_all(self.db.pool())
+        .await?;
+
+        Ok(rows.into_iter().collect())
     }
 
     /// Update bundle product price based on strategy

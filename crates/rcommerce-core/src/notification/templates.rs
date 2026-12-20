@@ -1,3 +1,21 @@
+// Copyright (C) 2026 PDG Global Limited (Hong Kong)
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// This file is part of rCommerce.
+//
+// rCommerce is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published
+// by the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// rCommerce is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with rCommerce.  If not, see <https://www.gnu.org/licenses/>.
+
 use crate::notification::i18n;
 use crate::{Error, Result};
 
@@ -1370,6 +1388,98 @@ impl TemplateVariables {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn builtin_templates_escape_hostile_guest_values() {
+        // Hostile values for every variable each template declares; every
+        // built-in template must render them escaped, with only the
+        // server-built row blocks passing through raw.
+        let hostile = "<img src=x onerror=alert(1)><script>alert(2)</script>&quot";
+        let ids = [
+            "admin_new_order_html",
+            "order_confirmation_html",
+            "order_shipped_html",
+            "refund_processed_html",
+            "welcome_html",
+        ];
+        for id in ids {
+            let template = NotificationTemplate::load(id).unwrap();
+            let mut vars = TemplateVariables::new();
+            for name in &template.variables {
+                vars.insert(name.clone(), hostile);
+            }
+            // Server-built rows pass raw by design; give them benign rows.
+            for key in HTML_VARIABLES {
+                vars.insert(*key, "<table><tr><td>row</td></tr></table>");
+            }
+            let out = template.render_html(&vars).unwrap().unwrap();
+            assert!(
+                !out.contains("<img src=x") && !out.contains("<script>alert(2)"),
+                "{id} left hostile markup raw: {out}"
+            );
+        }
+    }
+
+    #[test]
+    fn add_addresses_escapes_fields_and_keeps_line_breaks() {
+        let addr = crate::common::Address {
+            id: uuid::Uuid::nil(),
+            customer_id: uuid::Uuid::nil(),
+            first_name: "<script>x</script>".to_string(),
+            last_name: "Eve".to_string(),
+            company: None,
+            phone: None,
+            address1: "1 Rd".to_string(),
+            address2: None,
+            city: "A&B".to_string(),
+            state: Some("MA".to_string()),
+            country: "US".to_string(),
+            zip: "02446".to_string(),
+            is_default_shipping: false,
+            is_default_billing: false,
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        };
+        let template = NotificationTemplate::load("order_confirmation_html").unwrap();
+        let mut vars = TemplateVariables::new();
+        vars.add_addresses(&addr, &addr);
+        let out = template.render_html(&vars).unwrap().unwrap();
+        assert!(
+            out.contains("&lt;script&gt;x&lt;/script&gt; Eve<br>1 Rd<br>A&amp;B, MA 02446<br>US")
+        );
+        assert!(!out.contains("<script>x"));
+        assert!(!out.contains("&lt;br&gt;"), "line breaks double-escaped");
+    }
+
+    #[test]
+    fn html_render_escapes_guest_values_but_keeps_server_rows() {
+        let template = NotificationTemplate {
+            id: "test_html".to_string(),
+            name: "test".to_string(),
+            subject: "s".to_string(),
+            body: "b".to_string(),
+            html_body: Some(
+                "<p>Hello {{ name }}</p><div>{{ items }}</div><p>{{ customer_email }}</p>"
+                    .to_string(),
+            ),
+            channel: crate::notification::NotificationChannel::Email,
+            variables: vec![],
+            locale: "en".to_string(),
+        };
+        let mut vars = TemplateVariables::new();
+        vars.insert("name", "<img src=x onerror=alert(1)>Jake");
+        vars.insert("items", "<table><tr><td>Widget</td></tr></table>");
+        vars.insert("customer_email", "evil<script>alert(1)</script>@x.com");
+        let out = template.render_html(&vars).unwrap().unwrap();
+        assert!(!out.contains("<img src=x"), "guest name raw: {out}");
+        assert!(!out.contains("<script>"), "guest email raw: {out}");
+        assert!(out.contains("&lt;img src=x"), "escaped name");
+        assert!(
+            out.contains("<table><tr><td>Widget</td></tr></table>"),
+            "server rows raw"
+        );
+    }
+
     use super::*;
 
     #[test]

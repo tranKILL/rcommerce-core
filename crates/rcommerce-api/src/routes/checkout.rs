@@ -1,3 +1,21 @@
+// Copyright (C) 2026 PDG Global Limited (Hong Kong)
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// This file is part of rCommerce.
+//
+// rCommerce is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published
+// by the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// rCommerce is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with rCommerce.  If not, see <https://www.gnu.org/licenses/>.
+
 //! Checkout routes for order creation
 //!
 //! Provides endpoints for the complete checkout flow:
@@ -11,6 +29,7 @@ use axum::{
     routing::{get, post},
     Extension, Json, Router,
 };
+use rcommerce_core::repository::postgres::customer_repository::ADDRESS_COLUMNS;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -64,6 +83,8 @@ pub struct CompleteCheckoutApiRequest {
     pub selected_shipping_rate: ShippingRateResponse,
     /// Mark this order as a test order (accounting spec 2.2). Exported with
     /// test=true so accounting can book it to a suspense account.
+    /// Operator-only: ignored unless the caller holds an admin JWT — a
+    /// shopper must not be able to mark a real paid order as a test order.
     #[serde(default)]
     pub test: Option<bool>,
     /// Subscription option: turns this order into a subscription initial
@@ -341,10 +362,9 @@ impl From<CheckoutResult> for CheckoutResultResponse {
                 order_number: order_detail.order.order_number,
                 customer_id: order_detail.order.customer_id,
                 customer_email: order_detail.order.customer_email.clone(),
-                status: format!("{:?}", order_detail.order.status).to_lowercase(),
-                payment_status: format!("{:?}", order_detail.order.payment_status).to_lowercase(),
-                fulfillment_status: format!("{:?}", order_detail.order.fulfillment_status)
-                    .to_lowercase(),
+                status: order_detail.order.status.as_label().to_string(),
+                payment_status: order_detail.order.payment_status.as_label().to_string(),
+                fulfillment_status: order_detail.order.fulfillment_status.as_label().to_string(),
                 currency: order_detail.order.currency.to_string(),
                 subtotal: order_detail.order.subtotal,
                 tax_total: order_detail.order.tax_total,
@@ -380,12 +400,7 @@ impl From<CheckoutResult> for CheckoutResultResponse {
 }
 
 fn cart_access_error(error: rcommerce_core::Error) -> (StatusCode, Json<serde_json::Value>) {
-    let status =
-        StatusCode::from_u16(error.status_code()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-    (
-        status,
-        Json(serde_json::json!({"error": error.public_message()})),
-    )
+    super::error_json(error)
 }
 
 /// Initiate checkout endpoint
@@ -400,19 +415,9 @@ pub async fn initiate_checkout(
         .await
         .map_err(cart_access_error)?;
 
-    super::require_address_phone(&request.shipping_address.phone).map_err(|e| {
-        (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-    })?;
+    super::require_address_phone(&request.shipping_address.phone).map_err(super::error_json)?;
     if let Some(ref billing) = request.billing_address {
-        super::require_address_phone(&billing.phone).map_err(|e| {
-            (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({"error": e.to_string()})),
-            )
-        })?;
+        super::require_address_phone(&billing.phone).map_err(super::error_json)?;
     }
 
     // Build the core request
@@ -456,12 +461,7 @@ pub async fn select_shipping(
         .await
         .map_err(cart_access_error)?;
 
-    super::require_address_phone(&request.shipping_address.phone).map_err(|e| {
-        (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-    })?;
+    super::require_address_phone(&request.shipping_address.phone).map_err(super::error_json)?;
 
     // Convert shipping rate and create package estimate
     let shipping_rate: rcommerce_core::shipping::ShippingRate = request.shipping_rate.into();
@@ -497,6 +497,16 @@ pub async fn select_shipping(
     }
 }
 
+/// The test-order flag a checkout ends up with: only an admin's request to
+/// mark the order is honored; anyone else's flag is dropped.
+fn effective_test_flag(is_admin: bool, requested: Option<bool>) -> Option<bool> {
+    if is_admin {
+        requested
+    } else {
+        None
+    }
+}
+
 /// Complete checkout endpoint
 ///
 /// Finalizes the checkout, creates an order, and processes payment
@@ -510,8 +520,12 @@ pub async fn complete_checkout(
         .await
         .map_err(cart_access_error)?;
 
-    // Validate email
-    if request.customer_email.is_empty() || !request.customer_email.contains('@') {
+    // The `test` flag is operator-only (it steers accounting exports)
+    let is_admin = auth.as_ref().map(|a| a.is_admin()).unwrap_or(false);
+    let test_flag = effective_test_flag(is_admin, request.test);
+
+    // Validate email (single RFC 5322 address; rejects header/recipient injection)
+    if !rcommerce_core::email_address::is_valid_email(&request.customer_email) {
         return Err((
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({"error": "Invalid email address"})),
@@ -519,22 +533,13 @@ pub async fn complete_checkout(
     }
 
     // Phone is required on the shipping address (and billing, when supplied).
-    super::require_address_phone(&request.shipping_address.phone).map_err(|e| {
-        (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-    })?;
+    super::require_address_phone(&request.shipping_address.phone).map_err(super::error_json)?;
     if let Some(ref billing) = request.billing_address {
-        super::require_address_phone(&billing.phone).map_err(|e| {
-            (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({"error": e.to_string()})),
-            )
-        })?;
+        super::require_address_phone(&billing.phone).map_err(super::error_json)?;
     }
 
     // Authenticated customers must have a verified email to check out.
+    let mut account_email: Option<String> = None;
     if let Some(ref auth) = auth {
         let customer = state
             .customer_service
@@ -557,6 +562,30 @@ pub async fn complete_checkout(
                 })),
             ));
         }
+        account_email = Some(customer.email);
+    }
+
+    // Disposable domains are refused for new addresses only: an operator
+    // (admin) may enter any address, and a signed-in customer may keep using
+    // the address already on their account (accounts that predate the check
+    // are left alone).
+    let own_address = account_email.as_deref().is_some_and(|stored| {
+        stored
+            .trim()
+            .eq_ignore_ascii_case(request.customer_email.trim())
+    });
+    if !is_admin
+        && !own_address
+        && state
+            .disposable_email
+            .is_disposable_email(&request.customer_email)
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": rcommerce_core::disposable_email::PERMANENT_EMAIL_REQUIRED
+            })),
+        ));
     }
 
     // Subscriptions require an account (renewals bill a stored-card consent,
@@ -595,7 +624,7 @@ pub async fn complete_checkout(
         vat_id: request.vat_id,
         notes: request.notes,
         selected_shipping_rate: request.selected_shipping_rate.into(),
-        test: request.test,
+        test: test_flag,
         subscription: request.subscription,
         payment_consent_id: request.payment_consent_id,
         fulfillment_location_id: request.fulfillment_location_id,
@@ -1028,9 +1057,9 @@ pub(crate) async fn send_order_confirmation_email(
                 order_detail.order.shipping_address_id,
                 order_detail.order.customer_id,
             ) {
-                sqlx::query_as::<_, rcommerce_core::common::Address>(
-                    "SELECT * FROM addresses WHERE id = $1 AND customer_id = $2",
-                )
+                sqlx::query_as::<_, rcommerce_core::common::Address>(sqlx::AssertSqlSafe(format!(
+                    "SELECT {ADDRESS_COLUMNS} FROM addresses WHERE id = $1 AND customer_id = $2"
+                )))
                 .bind(addr_id)
                 .bind(cust_id)
                 .fetch_optional(db.pool())
@@ -1216,4 +1245,28 @@ pub fn router() -> Router<AppState> {
         .route("/checkout/complete", post(complete_checkout))
         .route("/checkout/confirm", post(confirm_checkout))
         .route("/shipping/countries", get(shipping_countries))
+}
+
+#[cfg(test)]
+mod test_flag_tests {
+    use super::effective_test_flag;
+
+    #[test]
+    fn shopper_test_flag_is_dropped() {
+        assert_eq!(effective_test_flag(false, Some(true)), None);
+        assert_eq!(effective_test_flag(false, Some(false)), None);
+    }
+
+    #[test]
+    fn guest_test_flag_is_dropped() {
+        // No JWT at all is is_admin = false by the caller
+        assert_eq!(effective_test_flag(false, Some(true)), None);
+    }
+
+    #[test]
+    fn admin_test_flag_is_honored() {
+        assert_eq!(effective_test_flag(true, Some(true)), Some(true));
+        assert_eq!(effective_test_flag(true, Some(false)), Some(false));
+        assert_eq!(effective_test_flag(true, None), None);
+    }
 }

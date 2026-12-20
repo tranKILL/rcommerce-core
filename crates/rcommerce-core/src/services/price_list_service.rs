@@ -450,10 +450,26 @@ struct CartLine {
     id: Uuid,
     product_id: Uuid,
     variant_id: Option<Uuid>,
+    /// Packs on the line
     quantity: i32,
+    /// Units in one pack (the variant's pack size, else the product's)
+    pack_size: i32,
     /// A manual discount given at the till, in percent
     #[sqlx(default)]
     manual_discount_percent: Option<Decimal>,
+}
+
+impl CartLine {
+    /// Units on the line: price rules and promotions count units, the line
+    /// counts packs
+    fn units(&self) -> i32 {
+        self.quantity.saturating_mul(self.pack_size.max(1))
+    }
+
+    /// Turns a unit price into the line's price per pack
+    fn per_pack(&self, unit: Decimal) -> Decimal {
+        unit * Decimal::from(self.pack_size.max(1))
+    }
 }
 
 /// What a manual discount of `percent` takes off a unit priced `price`
@@ -483,7 +499,7 @@ fn price_items<'a>(
                 product_id: line.product_id,
                 variant_id: line.variant_id,
                 base_price: base,
-                quantity: line.quantity,
+                quantity: line.units(),
             };
             Some((line, item))
         })
@@ -499,6 +515,8 @@ pub struct RepricedCart {
     pub paths: HashMap<Uuid, HashSet<Uuid>>,
     /// What each catalogue promotion takes off the lines (in their prices)
     pub catalogue_savings: Vec<CartPromotion>,
+    /// Units in one pack, per regular cart line (a line counts packs)
+    pub pack_sizes: HashMap<Uuid, i32>,
 }
 
 /// What catalogue promotions take off `lines`, per promotion, against their
@@ -520,7 +538,7 @@ fn catalogue_savings(
             &applied,
             price.negotiated_price,
             price.price,
-            line.quantity,
+            line.units(),
         );
         for (id, saving) in shares {
             match totals.iter_mut().find(|t| t.id == id) {
@@ -580,18 +598,19 @@ async fn write_line_prices(
         let promotions: Vec<Uuid> = price.promotions.iter().map(|p| p.id).collect();
         // a manual discount given at the till comes after every other price
         let manual = manual_discount(price.price, line.manual_discount_percent);
+        // prices resolve per unit; the line is priced per pack
         sqlx::query(
             "UPDATE cart_items SET unit_price = $2, subtotal = $2 * quantity, price_list_id = $3, \
              original_price = $4, promotion_ids = $5, negotiated_price = $6, manual_discount = $7, \
              updated_at = NOW() WHERE id = $1",
         )
         .bind(line.id)
-        .bind(price.price - manual)
+        .bind(line.per_pack(price.price - manual))
         .bind(price.price_list_id)
-        .bind(price.base_price)
+        .bind(line.per_pack(price.base_price))
         .bind(&promotions)
-        .bind(price.negotiated_price)
-        .bind(manual)
+        .bind(line.per_pack(price.negotiated_price))
+        .bind(line.per_pack(manual))
         .execute(&mut *conn)
         .await?;
     }
@@ -614,10 +633,14 @@ pub async fn reprice_cart_lines(
     };
     let promotions = live_promotions(&mut *conn, &buyer_of(&context, email)).await?;
     let lines: Vec<CartLine> = sqlx::query_as(
-        "SELECT id, product_id, variant_id, quantity, manual_discount_percent FROM cart_items WHERE cart_id = $1 \
-           AND COALESCE((custom_attributes->>'is_bundle_component')::boolean, false) = false \
-           AND COALESCE((custom_attributes->>'is_bundle_parent')::boolean, false) = false \
-           AND custom_attributes->>'gift_promotion_id' IS NULL",
+        "SELECT ci.id, ci.product_id, ci.variant_id, ci.quantity, ci.manual_discount_percent, \
+           COALESCE(v.pack_size, p.pack_size) AS pack_size \
+         FROM cart_items ci JOIN products p ON p.id = ci.product_id \
+         LEFT JOIN product_variants v ON v.id = ci.variant_id \
+         WHERE ci.cart_id = $1 \
+           AND COALESCE((ci.custom_attributes->>'is_bundle_component')::boolean, false) = false \
+           AND COALESCE((ci.custom_attributes->>'is_bundle_parent')::boolean, false) = false \
+           AND ci.custom_attributes->>'gift_promotion_id' IS NULL",
     )
     .bind(cart_id)
     .fetch_all(&mut *conn)
@@ -637,11 +660,13 @@ pub async fn reprice_cart_lines(
     let prices = resolve_with(&mut *conn, context, &items, &promotions, Some(&amounts)).await?;
     let catalogue_savings = catalogue_savings(&priced, &prices, &promotions);
     write_line_prices(&mut *conn, &priced, prices).await?;
+    let pack_sizes = lines.iter().map(|l| (l.id, l.pack_size.max(1))).collect();
     Ok(RepricedCart {
         context,
         promotions,
         paths,
         catalogue_savings,
+        pack_sizes,
     })
 }
 

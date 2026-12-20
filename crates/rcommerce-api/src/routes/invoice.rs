@@ -1,3 +1,21 @@
+// Copyright (C) 2026 PDG Global Limited (Hong Kong)
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// This file is part of rCommerce.
+//
+// rCommerce is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published
+// by the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// rCommerce is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with rCommerce.  If not, see <https://www.gnu.org/licenses/>.
+
 //! Invoice HTML generator for rCommerce orders.
 //!
 //! Generates a beautiful, print-friendly HTML invoice that can be
@@ -20,6 +38,7 @@ fn payment_text(order: &Order, locale: &str) -> String {
         PaymentStatus::Failed => "payment_failed",
         PaymentStatus::Cancelled => "payment_cancelled",
         PaymentStatus::Refunded => "refunded",
+        PaymentStatus::PartiallyRefunded => "partially_refunded",
     };
     i18n::text(locale, "order_document", key)
 }
@@ -158,7 +177,14 @@ pub fn invoice_data_from_order(
         .iter()
         .filter(|i| i.is_bundle_component != Some(true))
         .map(|i| InvoiceItem {
-            name: i.name.clone(),
+            // Pack info comes from the order item's pack_size SNAPSHOT, so an
+            // invoice reprinted after a pack-size edit still shows what was
+            // actually ordered (issue #49). unit_price is already per-pack.
+            name: if i.pack_size > 1 {
+                format!("{} (pack of {})", i.name, i.pack_size)
+            } else {
+                i.name.clone()
+            },
             variant_title: i.variant_name.clone(),
             sku: i.sku.clone(),
             quantity: i.quantity,
@@ -181,7 +207,7 @@ pub fn invoice_data_from_order(
         company_lines: branding.address_lines.clone(),
         order_number: order.order_number.clone(),
         order_date: i18n::date(locale, order.created_at.date_naive()),
-        status: format!("{:?}", order.status).to_lowercase(),
+        status: order.status.as_label().to_string(),
         currency: order.currency.to_string(),
         customer_email: order.customer_email.clone(),
         billing,
@@ -263,10 +289,7 @@ pub fn generate_invoice_html(data: &InvoiceData) -> Result<String, String> {
         .join("\n");
 
     let t = |key: &str| escape_html(&data.text(key));
-    let status_key = match data.status.as_str() {
-        "onhold" => "status_on_hold".to_string(),
-        other => format!("status_{other}"),
-    };
+    let status_key = format!("status_{}", data.status);
     let payment_row = if data.payment_method.is_empty() {
         String::new()
     } else {
@@ -465,7 +488,7 @@ pub fn generate_invoice_html(data: &InvoiceData) -> Result<String, String> {
         l_shipping = t("shipping"),
         l_tax = t("tax"),
         thanks = escape_html(&data.text("thanks").replace("{email}", contact)),
-        customer_email = data.customer_email,
+        customer_email = escape_html(&data.customer_email),
         billing_html = format_address_html(&billing_lines, &t("no_address")),
         shipping_html = format_address_html(&shipping_lines, &t("no_address")),
         items_html = items_html,
@@ -561,6 +584,7 @@ mod tests {
                     weight: None,
                     weight_unit: None,
                     is_bundle_component: Some(component),
+                    pack_size: 1,
                     metadata: serde_json::json!({}),
                     created_at: Utc::now(),
                 }
@@ -708,5 +732,72 @@ mod tests {
         assert!(french.contains(r#"<html lang="fr">"#));
         assert!(french.contains("Bon de commande") && french.contains("n'est pas une facture"));
         assert!(french.contains("Payé") && !french.contains("Invoice"));
+    }
+
+    fn hostile_invoice_data() -> InvoiceData {
+        InvoiceData {
+            order_number: "ORD-XSS-1".to_string(),
+            order_date: "2026-12-01".to_string(),
+            status: "confirmed".to_string(),
+            currency: "USD".to_string(),
+            customer_email: "evil<script>alert(1)</script>@example.com".to_string(),
+            billing: None,
+            shipping: None,
+            items: vec![InvoiceItem {
+                name: "Widget".to_string(),
+                variant_title: None,
+                sku: None,
+                quantity: 1,
+                unit_price: "10.00".to_string(),
+                total: "10.00".to_string(),
+                weight: None,
+            }],
+            subtotal: "10.00".to_string(),
+            discount_total: Some("2.00".to_string()),
+            coupon_code: Some("<img src=x onerror=alert(1)>".to_string()),
+            shipping_total: "0.00".to_string(),
+            tax_total: "0.00".to_string(),
+            total: "8.00".to_string(),
+            payment_method: "<script>alert(1)</script> Visa".to_string(),
+            shipping_method: None,
+            locale: "en".to_string(),
+            summary_only: false,
+            fulfilment: None,
+            brand_name: String::new(),
+            brand_email: String::new(),
+            logo: None,
+            buyer_logo: None,
+            company_lines: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn test_invoice_escapes_customer_email_coupon_and_payment() {
+        let html = generate_invoice_html(&hostile_invoice_data()).unwrap();
+        assert!(
+            !html.contains("<script>alert(1)</script>"),
+            "raw script must not appear"
+        );
+        assert!(
+            !html.contains("<img src=x onerror=alert(1)>"),
+            "raw img tag must not appear"
+        );
+        assert!(
+            html.contains("evil&lt;script&gt;"),
+            "customer_email escaped"
+        );
+        assert!(
+            html.contains("&lt;img src=x onerror=alert(1)&gt;"),
+            "coupon code escaped"
+        );
+        assert!(
+            html.contains("&lt;script&gt;alert(1)&lt;/script&gt; Visa"),
+            "payment display escaped"
+        );
+        // Coupon label still labels the discount row
+        assert!(
+            html.contains("Discount (&lt;img"),
+            "discount row keeps escaped coupon label"
+        );
     }
 }

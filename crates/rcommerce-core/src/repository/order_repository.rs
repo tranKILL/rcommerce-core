@@ -1,3 +1,21 @@
+// Copyright (C) 2026 PDG Global Limited (Hong Kong)
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// This file is part of rCommerce.
+//
+// rCommerce is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published
+// by the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// rCommerce is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with rCommerce.  If not, see <https://www.gnu.org/licenses/>.
+
 //! Order Repository
 //!
 //! Database repository for order-related operations following the repository pattern.
@@ -74,7 +92,119 @@ pub struct OrderFilter {
     pub fulfillment_status: Option<FulfillmentStatus>,
     pub date_from: Option<DateTime<Utc>>,
     pub date_to: Option<DateTime<Utc>>,
+    /// Case-insensitive substring match on `order_number` OR
+    /// `customer_email`. `%`, `_` and `\` in the term are matched literally
+    /// (ILIKE with backslash escaping), so a search for "100%" finds order
+    /// numbers containing "100%", not every order. An empty or
+    /// whitespace-only string is treated as no filter (not as a match-all
+    /// pattern), so it cannot drop rows if either column ever becomes
+    /// nullable; surrounding whitespace in a non-empty term stays literal.
+    /// NUL bytes are stripped (they cannot exist in a PostgreSQL text value
+    /// and would fail the bind); a term left empty afterwards is no filter.
+    /// Non-ASCII case-insensitivity follows the database collation: under
+    /// `en_US.UTF-8` or ICU, `ÉMILE@` matches `émile@`; under `LC_CTYPE=C`
+    /// it does not.
     pub search: Option<String>,
+}
+
+/// One bound filter value, in clause order. [`filter_plan`] produces the
+/// clause text and this bind plan together, and both `list_orders` and
+/// `count_orders` apply the same plan through [`bind_filter!`], so a filter
+/// can never apply to one query and not the other (#104: count used to
+/// honour only customer_id and status while list honoured six fields).
+enum FilterBind {
+    Customer(Uuid),
+    Status(OrderStatus),
+    Payment(PaymentStatus),
+    Fulfillment(FulfillmentStatus),
+    DateFrom(DateTime<Utc>),
+    DateTo(DateTime<Utc>),
+    Search(String),
+}
+
+/// Build the shared WHERE suffix (leading " AND ..." clauses, numbered
+/// placeholders) and its bind plan for an order filter. One fixed field
+/// order; the placeholder numbers and the plan are produced in the same
+/// pass, so they cannot drift apart.
+fn filter_plan(filter: &OrderFilter) -> (String, Vec<FilterBind>) {
+    let mut sql = String::new();
+    let mut binds = Vec::new();
+    let mut idx = 0;
+    if let Some(customer_id) = filter.customer_id {
+        idx += 1;
+        sql.push_str(&format!(" AND customer_id = ${idx}"));
+        binds.push(FilterBind::Customer(customer_id));
+    }
+    if let Some(status) = &filter.status {
+        idx += 1;
+        sql.push_str(&format!(" AND status = ${idx}"));
+        binds.push(FilterBind::Status(*status));
+    }
+    if let Some(payment_status) = &filter.payment_status {
+        idx += 1;
+        sql.push_str(&format!(" AND payment_status = ${idx}"));
+        binds.push(FilterBind::Payment(*payment_status));
+    }
+    if let Some(fulfillment_status) = &filter.fulfillment_status {
+        idx += 1;
+        sql.push_str(&format!(" AND fulfillment_status = ${idx}"));
+        binds.push(FilterBind::Fulfillment(*fulfillment_status));
+    }
+    if let Some(date_from) = filter.date_from {
+        idx += 1;
+        sql.push_str(&format!(" AND created_at >= ${idx}"));
+        binds.push(FilterBind::DateFrom(date_from));
+    }
+    if let Some(date_to) = filter.date_to {
+        idx += 1;
+        sql.push_str(&format!(" AND created_at <= ${idx}"));
+        binds.push(FilterBind::DateTo(date_to));
+    }
+    // Empty or whitespace-only term = no filter, not a match-all "%%"
+    // pattern (which would silently drop rows with a NULL number/email if
+    // those ever became nullable). NUL bytes are stripped first: they cannot
+    // exist in a PostgreSQL text value, and binding one fails with `invalid
+    // byte sequence 0x00` (a 500 for any HTTP caller); a term left empty
+    // afterwards is no filter, like any empty term.
+    let search_nul_free = filter.search.as_deref().map(|s| s.replace('\0', ""));
+    if let Some(search) = search_nul_free.as_deref().filter(|s| !s.trim().is_empty()) {
+        idx += 1;
+        // Escape the LIKE metacharacters so the term matches literally, then
+        // wrap it in % for a substring match. One placeholder reused for both
+        // columns. No explicit ESCAPE clause: backslash is already the
+        // LIKE/ILIKE default, and an ESCAPE '\' literal is a syntax error
+        // under standard_conforming_strings = off.
+        let escaped = search
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        sql.push_str(&format!(
+            " AND (order_number ILIKE ${idx} OR customer_email ILIKE ${idx})"
+        ));
+        binds.push(FilterBind::Search(format!("%{escaped}%")));
+    }
+    (sql, binds)
+}
+
+/// Apply a [`filter_plan`] bind plan to a sqlx query. Works for both the
+/// `query_as` (list) and `query_scalar` (count) shapes: every arm binds one
+/// value and returns the same query type.
+macro_rules! bind_filter {
+    ($query:expr, $binds:expr) => {{
+        let mut query = $query;
+        for bind in $binds {
+            query = match bind {
+                FilterBind::Customer(v) => query.bind(v),
+                FilterBind::Status(v) => query.bind(v),
+                FilterBind::Payment(v) => query.bind(v),
+                FilterBind::Fulfillment(v) => query.bind(v),
+                FilterBind::DateFrom(v) => query.bind(v),
+                FilterBind::DateTo(v) => query.bind(v),
+                FilterBind::Search(v) => query.bind(v),
+            };
+        }
+        query
+    }};
 }
 
 /// PostgreSQL implementation of OrderRepository
@@ -112,92 +242,28 @@ impl OrderRepository for PostgresOrderRepository {
     }
 
     async fn list_orders(&self, filter: &OrderFilter) -> Result<Vec<Order>> {
-        let mut sql = String::from("SELECT * FROM orders WHERE 1=1");
-        let mut bind_idx = 0;
-
-        if filter.customer_id.is_some() {
-            bind_idx += 1;
-            sql.push_str(&format!(" AND customer_id = ${}", bind_idx));
-        }
-        if filter.status.is_some() {
-            bind_idx += 1;
-            sql.push_str(&format!(" AND status = ${}", bind_idx));
-        }
-        if filter.payment_status.is_some() {
-            bind_idx += 1;
-            sql.push_str(&format!(" AND payment_status = ${}", bind_idx));
-        }
-        if filter.fulfillment_status.is_some() {
-            bind_idx += 1;
-            sql.push_str(&format!(" AND fulfillment_status = ${}", bind_idx));
-        }
-        if filter.date_from.is_some() {
-            bind_idx += 1;
-            sql.push_str(&format!(" AND created_at >= ${}", bind_idx));
-        }
-        if filter.date_to.is_some() {
-            bind_idx += 1;
-            sql.push_str(&format!(" AND created_at <= ${}", bind_idx));
-        }
-
-        sql.push_str(" ORDER BY created_at DESC");
-
-        let mut query = sqlx::query_as::<_, Order>(sqlx::AssertSqlSafe(sql));
-
-        if let Some(customer_id) = filter.customer_id {
-            query = query.bind(customer_id);
-        }
-        if let Some(status) = &filter.status {
-            query = query.bind(format!("{:?}", status).to_lowercase());
-        }
-        if let Some(payment_status) = &filter.payment_status {
-            query = query.bind(format!("{:?}", payment_status).to_lowercase());
-        }
-        if let Some(fulfillment_status) = &filter.fulfillment_status {
-            query = query.bind(format!("{:?}", fulfillment_status).to_lowercase());
-        }
-        if let Some(date_from) = filter.date_from {
-            query = query.bind(date_from);
-        }
-        if let Some(date_to) = filter.date_to {
-            query = query.bind(date_to);
-        }
-
-        let orders = query
+        let (clauses, binds) = filter_plan(filter);
+        // id DESC breaks created_at ties deterministically (the API route
+        // already does this); without it, equal-timestamp rows come back in
+        // unstable physical order across runs.
+        let sql =
+            format!("SELECT * FROM orders WHERE 1=1{clauses} ORDER BY created_at DESC, id DESC");
+        let query = sqlx::query_as::<_, Order>(sqlx::AssertSqlSafe(sql.as_str()));
+        let orders = bind_filter!(query, binds)
             .fetch_all(&self.db)
             .await
             .map_err(|e| Error::Other(format!("Failed to fetch orders: {}", e)))?;
-
         Ok(orders)
     }
 
     async fn count_orders(&self, filter: &OrderFilter) -> Result<i64> {
-        let mut sql = String::from("SELECT COUNT(*) FROM orders WHERE 1=1");
-        let mut bind_idx = 0;
-
-        if filter.customer_id.is_some() {
-            bind_idx += 1;
-            sql.push_str(&format!(" AND customer_id = ${}", bind_idx));
-        }
-        if filter.status.is_some() {
-            bind_idx += 1;
-            sql.push_str(&format!(" AND status = ${}", bind_idx));
-        }
-
-        let mut query = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(sql));
-
-        if let Some(customer_id) = filter.customer_id {
-            query = query.bind(customer_id);
-        }
-        if let Some(status) = &filter.status {
-            query = query.bind(format!("{:?}", status).to_lowercase());
-        }
-
-        let count = query
+        let (clauses, binds) = filter_plan(filter);
+        let sql = format!("SELECT COUNT(*) FROM orders WHERE 1=1{clauses}");
+        let query = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(sql.as_str()));
+        let count = bind_filter!(query, binds)
             .fetch_one(&self.db)
             .await
             .map_err(|e| Error::Other(format!("Failed to count orders: {}", e)))?;
-
         Ok(count)
     }
 
@@ -221,9 +287,9 @@ impl OrderRepository for PostgresOrderRepository {
         .bind(&order.customer_email)
         .bind(order.billing_address_id)
         .bind(order.shipping_address_id)
-        .bind(format!("{:?}", order.status).to_lowercase())
-        .bind(format!("{:?}", order.fulfillment_status).to_lowercase())
-        .bind(format!("{:?}", order.payment_status).to_lowercase())
+        .bind(order.status)
+        .bind(order.fulfillment_status)
+        .bind(order.payment_status)
         .bind(&order.currency)
         .bind(order.subtotal)
         .bind(order.tax_total)
@@ -266,9 +332,9 @@ impl OrderRepository for PostgresOrderRepository {
         .bind(&order.customer_email)
         .bind(order.billing_address_id)
         .bind(order.shipping_address_id)
-        .bind(format!("{:?}", order.status).to_lowercase())
-        .bind(format!("{:?}", order.fulfillment_status).to_lowercase())
-        .bind(format!("{:?}", order.payment_status).to_lowercase())
+        .bind(order.status)
+        .bind(order.fulfillment_status)
+        .bind(order.payment_status)
         .bind(order.subtotal)
         .bind(order.tax_total)
         .bind(order.shipping_total)
@@ -289,7 +355,7 @@ impl OrderRepository for PostgresOrderRepository {
         let order = sqlx::query_as::<_, Order>(
             "UPDATE orders SET status = $1::order_status, updated_at = NOW() WHERE id = $2 RETURNING *",
         )
-        .bind(format!("{:?}", status).to_lowercase())
+        .bind(status)
         .bind(id)
         .fetch_one(&self.db)
         .await
@@ -300,7 +366,7 @@ impl OrderRepository for PostgresOrderRepository {
 
     async fn update_payment_status(&self, id: Uuid, status: PaymentStatus) -> Result<()> {
         sqlx::query("UPDATE orders SET payment_status = $1, updated_at = NOW() WHERE id = $2")
-            .bind(format!("{:?}", status).to_lowercase())
+            .bind(status)
             .bind(id)
             .execute(&self.db)
             .await
@@ -311,7 +377,7 @@ impl OrderRepository for PostgresOrderRepository {
 
     async fn update_fulfillment_status(&self, id: Uuid, status: FulfillmentStatus) -> Result<()> {
         sqlx::query("UPDATE orders SET fulfillment_status = $1, updated_at = NOW() WHERE id = $2")
-            .bind(format!("{:?}", status).to_lowercase())
+            .bind(status)
             .bind(id)
             .execute(&self.db)
             .await

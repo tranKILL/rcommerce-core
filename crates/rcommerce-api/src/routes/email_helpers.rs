@@ -1,3 +1,21 @@
+// Copyright (C) 2026 PDG Global Limited (Hong Kong)
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// This file is part of rCommerce.
+//
+// rCommerce is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published
+// by the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// rCommerce is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with rCommerce.  If not, see <https://www.gnu.org/licenses/>.
+
 //! Shared fire-and-forget email helpers for order lifecycle events.
 //!
 //! All sends are best-effort: failures are logged with `warn!` and never
@@ -912,6 +930,7 @@ mod tests {
             weight: None,
             weight_unit: None,
             is_bundle_component: None,
+            pack_size: 1,
             metadata: serde_json::json!({}),
             created_at: now,
         };
@@ -973,6 +992,51 @@ mod tests {
         assert!(html.contains("$5.00")); // shipping
         assert!(html.contains("$0.80")); // tax
         assert!(html.contains("$15.80")); // total, written like every amount
+    }
+
+    #[test]
+    fn test_admin_order_email_address_is_markup_and_escaped() {
+        let detail = sample_order_detail("0.00");
+        let addr = sample_address_json();
+        let hostile = serde_json::json!({
+            "first_name": "<script>alert(1)</script>",
+            "last_name": "Eve",
+            "address1": "<img src=x onerror=alert(2)>",
+            "address2": "",
+            "city": "Boston",
+            "state": "MA",
+            "zip": "02110",
+            "country": "US"
+        });
+        let notification = build_admin_order_notification(
+            "admin@example.com",
+            &detail,
+            Some(&addr),
+            Some(&hostile),
+            &brand_fixture(),
+            "en",
+        )
+        .unwrap();
+        let html = notification.html_body.as_deref().unwrap();
+        // Shipping column renders as markup, not escaped tags
+        assert!(
+            html.contains(
+                "<strong>Jane Doe</strong><br>123 Main St<br>Los Angeles, CA 90001<br>US</p>"
+            ),
+            "shipping address must render as markup: {html}"
+        );
+        assert!(
+            !html.contains("&lt;strong&gt;"),
+            "address markup double-escaped"
+        );
+        assert!(
+            !html.contains("&lt;br&gt;"),
+            "address markup double-escaped"
+        );
+        // Billing column: guest-typed fields stay escaped
+        assert!(!html.contains("<script>alert(1)"));
+        assert!(!html.contains("<img src=x"));
+        assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt; Eve"));
     }
 
     #[test]

@@ -187,6 +187,16 @@ document lists the third-party software included in or used by R Commerce.
 - **Copyright**: futures-rs Contributors
 - **Repository**: https://github.com/rust-lang/futures-rs
 
+## Data
+
+### disposable-email-domains
+- **License**: CC0 1.0 Universal (public domain dedication)
+- **Copyright**: none claimed (disposable-email-domains contributors)
+- **Repository**: https://github.com/disposable-email-domains/disposable-email-domains
+- **Used as**: `crates/rcommerce-core/assets/disposable_email_blocklist.conf`
+  (the upstream `disposable_email_blocklist.conf`; the file header records
+  the upstream commit)
+
 ## CLI
 
 ### clap
@@ -219,6 +229,15 @@ document lists the third-party software included in or used by R Commerce.
 - **Repository**: https://github.com/squidfunk/mkdocs-material
 
 ---
+
+## Vendored Components
+
+### mmapio
+- **License**: MIT/Apache-2.0 dual license
+- **Copyright**: Dan Burkert (2015), per the vendored LICENSE-MIT
+- **Repository**: https://github.com/henrylee2cn/mmapio
+- **Note**: vendored at `vendor/mmapio/` (version 0.9.1) with local build fixes;
+  its LICENSE-MIT and LICENSE-APACHE files are included there
 
 ## Full License Texts
 

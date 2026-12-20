@@ -1,3 +1,21 @@
+// Copyright (C) 2026 PDG Global Limited (Hong Kong)
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// This file is part of rCommerce.
+//
+// rCommerce is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published
+// by the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// rCommerce is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with rCommerce.  If not, see <https://www.gnu.org/licenses/>.
+
 //! Refresh-token sessions.
 //!
 //! Every login opens a session row. A refresh token names its session (`sid`) and the
@@ -10,9 +28,13 @@
 //! the session has ended (sign-out, password change, reset, refresh reuse). Whether a
 //! session is live is cached for 30 seconds per process, and ending a session here
 //! clears its entry at once.
+//!
+//! Ended and expired rows are deleted at the customer's next sign-in, with a bounded
+//! sweep of other customers' rows; refresh tokens issued before sessions existed are
+//! exchanged exactly once (`legacy_refresh_used`).
 
 use chrono::{DateTime, Duration, Utc};
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
@@ -158,6 +180,27 @@ pub async fn start(
     lifetime: Duration,
     mfa: bool,
 ) -> Result<SessionToken> {
+    // Housekeeping: the customer's expired and ended rows go, so sessions do not
+    // accumulate. A deleted row can no longer be rotated or checked live, the same
+    // refusal as an ended session.
+    sqlx::query(
+        "DELETE FROM auth_sessions \
+         WHERE customer_id = $1 AND (expires_at < NOW() OR revoked_at IS NOT NULL)",
+    )
+    .bind(customer_id)
+    .execute(pool)
+    .await?;
+    let mut conn = pool.acquire().await?;
+    insert_session(&mut conn, customer_id, lifetime, mfa).await
+}
+
+/// Insert a new session row and return its first token
+async fn insert_session(
+    conn: &mut PgConnection,
+    customer_id: Uuid,
+    lifetime: Duration,
+    mfa: bool,
+) -> Result<SessionToken> {
     let token = SessionToken {
         session_id: Uuid::new_v4(),
         token_id: Uuid::new_v4(),
@@ -173,9 +216,63 @@ pub async fn start(
     .bind(token.token_id)
     .bind(token.expires_at)
     .bind(token.mfa)
-    .execute(pool)
+    .execute(conn)
     .await?;
     Ok(token)
+}
+
+/// Result of exchanging a pre-upgrade (no-session) refresh token
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LegacyExchange {
+    /// First use: here is the session it opened
+    Exchanged(SessionToken),
+    /// This token was exchanged before; it is refused
+    AlreadyUsed,
+}
+
+/// Exchange a pre-upgrade refresh token exactly once, for a session lasting what
+/// remains of the token's own lifetime (without a second factor).
+///
+/// The token's hash is recorded in `legacy_refresh_used` in the SAME transaction
+/// as the session it opens. A conflict means the token was already exchanged:
+/// nothing of this attempt commits, and the session the first exchange opened is
+/// left alone, so that device keeps working. Two concurrent exchanges of one token
+/// therefore have exactly one winner.
+pub async fn exchange_legacy(
+    pool: &PgPool,
+    customer_id: Uuid,
+    lifetime: Duration,
+    token_hash: &str,
+) -> Result<LegacyExchange> {
+    let mut tx = pool.begin().await?;
+    let claimed = sqlx::query(
+        "INSERT INTO legacy_refresh_used (token_hash, customer_id, used_at) \
+         VALUES ($1, $2, $3) ON CONFLICT (token_hash) DO NOTHING",
+    )
+    .bind(token_hash)
+    .bind(customer_id)
+    .bind(Utc::now())
+    .execute(&mut *tx)
+    .await?;
+    if claimed.rows_affected() == 0 {
+        tx.rollback().await?;
+        return Ok(LegacyExchange::AlreadyUsed);
+    }
+    let token = insert_session(&mut tx, customer_id, lifetime, false).await?;
+    tx.commit().await?;
+    Ok(LegacyExchange::Exchanged(token))
+}
+
+/// Delete used-token records older than the longest refresh lifetime: after that
+/// no token they could refuse is still valid. Called at sign-in, next to the
+/// session cleanup in `start`.
+pub async fn cleanup_legacy_used(pool: &PgPool, max_refresh_lifetime: Duration) -> Result<u64> {
+    let cutoff = Utc::now() - max_refresh_lifetime;
+    let removed = sqlx::query("DELETE FROM legacy_refresh_used WHERE used_at < $1")
+        .bind(cutoff)
+        .execute(pool)
+        .await?;
+    Ok(removed.rows_affected())
 }
 
 /// Accept refresh token `token_id` of session `session_id` once and name its successor.
@@ -295,6 +392,34 @@ pub async fn revoke_others(
 /// End every live session of `customer_id`, and its setup tokens; returns how many
 /// sessions were ended
 pub async fn revoke_all(pool: &PgPool, customer_id: Uuid, reason: RevokeReason) -> Result<u64> {
+    let mut conn = pool.acquire().await?;
+    let ended = revoke_all_on(&mut conn, customer_id, reason).await?;
+    forget(None, customer_id);
+    Ok(ended)
+}
+
+/// Transactional form: commits with the password hash and its stamp, so a failure
+/// cannot leave a changed password with live old sessions. Call
+/// [`forget_customer`] once the transaction has committed.
+pub async fn revoke_all_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    customer_id: Uuid,
+    reason: RevokeReason,
+) -> Result<u64> {
+    revoke_all_on(tx, customer_id, reason).await
+}
+
+/// Forget the cached liveness answers of every session of `customer_id` (after a
+/// revocation committed in a transaction)
+pub fn forget_customer(customer_id: Uuid) {
+    forget(None, customer_id);
+}
+
+async fn revoke_all_on(
+    conn: &mut PgConnection,
+    customer_id: Uuid,
+    reason: RevokeReason,
+) -> Result<u64> {
     forget(None, customer_id);
     let done = sqlx::query(
         "UPDATE auth_sessions SET revoked_at = NOW(), revoked_reason = $2 \
@@ -302,9 +427,9 @@ pub async fn revoke_all(pool: &PgPool, customer_id: Uuid, reason: RevokeReason) 
     )
     .bind(customer_id)
     .bind(reason.as_str())
-    .execute(pool)
+    .execute(&mut *conn)
     .await?;
-    end_setups(pool, customer_id).await?;
+    end_setups(&mut *conn, customer_id).await?;
     // A lost or stolen phone stops getting the account's notifications too; the
     // apps register again after signing in
     if !matches!(
@@ -313,23 +438,44 @@ pub async fn revoke_all(pool: &PgPool, customer_id: Uuid, reason: RevokeReason) 
     ) {
         sqlx::query("DELETE FROM push_devices WHERE customer_id = $1")
             .bind(customer_id)
-            .execute(pool)
+            .execute(&mut *conn)
             .await?;
     }
-    forget(None, customer_id);
     Ok(done.rows_affected())
 }
 
 /// Delete the setup tokens of `customer_id` (staff adding a first factor): a
 /// password change or reset, an admin's reset or a first factor ends them
-async fn end_setups(pool: &PgPool, customer_id: Uuid) -> Result<()> {
+async fn end_setups<'e, E>(executor: E, customer_id: Uuid) -> Result<()>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+{
     use crate::services::two_factor::challenge::ChallengeKind;
     sqlx::query("DELETE FROM auth_challenges WHERE customer_id = $1 AND kind = $2")
         .bind(customer_id)
         .bind(ChallengeKind::Setup.as_str())
-        .execute(pool)
+        .execute(executor)
         .await?;
     Ok(())
+}
+
+/// Rows deleted per sweep call. Public so the sign-in path and the test pin the
+/// same number instead of drifting apart.
+pub const SWEEP_LIMIT: i64 = 500;
+
+/// Sweep up to `limit` expired or ended rows of ANY customer, so the table cannot
+/// grow for ever through customers who never sign in again. Bounded per call (one
+/// sign-in); the per-customer cleanup in `start` handles the rest.
+pub async fn sweep_expired(pool: &PgPool, limit: i64) -> Result<u64> {
+    let done = sqlx::query(
+        "DELETE FROM auth_sessions WHERE id IN \
+         (SELECT id FROM auth_sessions \
+          WHERE expires_at < NOW() OR revoked_at IS NOT NULL LIMIT $1)",
+    )
+    .bind(limit)
+    .execute(pool)
+    .await?;
+    Ok(done.rows_affected())
 }
 
 #[cfg(test)]
@@ -345,6 +491,9 @@ mod tests {
             RevokeReason::FactorsReset,
             RevokeReason::SecondFactorRequired,
             RevokeReason::SecondFactorAdded,
+            RevokeReason::SignInDisowned,
+            RevokeReason::SignedOutElsewhere,
+            RevokeReason::RiskyRefresh,
         ] {
             assert!(reason.as_str().len() <= 32);
         }

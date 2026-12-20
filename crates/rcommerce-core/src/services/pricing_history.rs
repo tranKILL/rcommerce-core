@@ -102,11 +102,15 @@ struct LineFacts {
     price_list_name: Option<String>,
     negotiated_price: Option<Decimal>,
     cost_price: Option<Decimal>,
-    /// What a manual discount given at the till took off each unit
+    /// What a manual discount given at the till took off each pack (each unit
+    /// when not sold in packs)
     #[sqlx(default)]
     manual_discount: Decimal,
     #[sqlx(default)]
     manual_discount_reason: Option<String>,
+    /// Units in one pack (1: single units); the line's prices are per pack
+    #[sqlx(default)]
+    pack_size: i32,
 }
 
 fn gift_promotion(item: &CartItem) -> Option<Uuid> {
@@ -144,11 +148,14 @@ fn line_savings(
         .filter_map(|id| promotions.get(id))
         .collect();
     let manual = facts.map(|f| f.manual_discount).unwrap_or_default();
+    // promotions work on unit prices: a line of packs is its units
+    let pack = facts.map_or(1, |f| f.pack_size.max(1));
+    let per_unit = |price: Decimal| price / Decimal::from(pack);
     let mut savings: Vec<LineSaving> = chain_savings(
         &applied,
-        negotiated,
-        item.unit_price + manual,
-        item.quantity,
+        per_unit(negotiated),
+        per_unit(item.unit_price + manual),
+        item.quantity.saturating_mul(pack),
     )
     .into_iter()
     .filter_map(|(id, saving)| promotions.get(&id).map(|p| LineSaving::of(p, saving)))
@@ -199,7 +206,8 @@ async fn line_facts(conn: &mut PgConnection, cart_id: Uuid) -> Result<HashMap<Uu
     let rows: Vec<LineFacts> = sqlx::query_as(
         "SELECT ci.id, ci.price_list_id, pl.name AS price_list_name, ci.negotiated_price, \
                 COALESCE(v.cost_price, p.cost_price)::numeric AS cost_price, \
-                ci.manual_discount, ci.manual_discount_reason \
+                ci.manual_discount, ci.manual_discount_reason, \
+                COALESCE(v.pack_size, p.pack_size, 1) AS pack_size \
          FROM cart_items ci \
          LEFT JOIN price_lists pl ON pl.id = ci.price_list_id \
          LEFT JOIN products p ON p.id = ci.product_id \
@@ -764,6 +772,56 @@ mod tests {
                 (percent.id, Decimal::from(4)),
                 (amount.id, Decimal::from(2))
             ]
+        );
+    }
+
+    #[test]
+    fn a_pack_line_shares_its_saving_per_unit() {
+        use rust_decimal_macros::dec;
+        // packs of 6 at 2.50 a unit (15.00 a pack): fixed price 2.00, then
+        // 10 % off: 2.50 → 2.00 → 1.80, on 2 packs (12 units)
+        let fixed = promotion("fixed_price", 2, true);
+        let percent = promotion("percent_off", 10, true);
+        let item = CartItem {
+            id: Uuid::new_v4(),
+            cart_id: Uuid::new_v4(),
+            product_id: Uuid::new_v4(),
+            variant_id: None,
+            quantity: 2,
+            unit_price: dec!(10.80),
+            original_price: dec!(15.00),
+            subtotal: dec!(21.60),
+            discount_amount: Decimal::ZERO,
+            total: dec!(21.60),
+            sku: None,
+            title: "Tiles".into(),
+            variant_title: None,
+            image_url: None,
+            requires_shipping: true,
+            is_gift_card: false,
+            custom_attributes: None,
+            promotion_ids: vec![fixed.id, percent.id],
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        let facts = LineFacts {
+            id: item.id,
+            price_list_id: None,
+            price_list_name: None,
+            negotiated_price: Some(dec!(15.00)),
+            cost_price: None,
+            manual_discount: Decimal::ZERO,
+            manual_discount_reason: None,
+            pack_size: 6,
+        };
+        let promotions = HashMap::from([(fixed.id, fixed.clone()), (percent.id, percent.clone())]);
+        let shares: Vec<(Uuid, Decimal)> = line_savings(&item, Some(&facts), &promotions)
+            .into_iter()
+            .map(|s| (s.id, s.saving))
+            .collect();
+        assert_eq!(
+            shares,
+            vec![(fixed.id, dec!(6.00)), (percent.id, dec!(2.40))]
         );
     }
 

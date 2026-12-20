@@ -1,3 +1,21 @@
+// Copyright (C) 2026 PDG Global Limited (Hong Kong)
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// This file is part of rCommerce.
+//
+// rCommerce is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published
+// by the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// rCommerce is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with rCommerce.  If not, see <https://www.gnu.org/licenses/>.
+
 pub mod calculation;
 pub mod fulfillment;
 pub mod lifecycle;
@@ -10,7 +28,7 @@ use uuid::Uuid;
 pub use calculation::{OrderCalculator, OrderTotals};
 pub use fulfillment::{Fulfillment, FulfillmentStatus, TrackingInfo};
 pub use lifecycle::{OrderEvent, OrderStatus, OrderTransition};
-pub use service::OrderService;
+pub use service::{CancelOutcome, OrderService, RefundOutcome};
 
 /// Core order struct
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -73,11 +91,19 @@ pub struct OrderItem {
     /// $0 fulfillment line of a bundle parent; hidden from customer/admin
     /// displays (stock reservation only)
     pub is_bundle_component: Option<bool>,
+    /// Snapshot of the effective pack size at order time (units per pack).
+    /// Refund restock and invoices use this, never current product values.
+    pub pack_size: i32,
     pub metadata: serde_json::Value,
     pub created_at: DateTime<Utc>,
 }
 
 /// Payment status for orders
+///
+/// Every label of the `payment_status` Postgres enum must be decodable
+/// here: the API writes `cancelled` (payment cancellation route), and
+/// rows written through `models::PaymentStatus` are read back through
+/// this one on the repository surface (#106).
 #[derive(Debug, Clone, Copy, PartialEq, sqlx::Type)]
 #[sqlx(type_name = "payment_status", rename_all = "snake_case")]
 pub enum PaymentStatus {
@@ -85,8 +111,26 @@ pub enum PaymentStatus {
     Authorized,
     Paid,
     Failed,
+    Cancelled,
     Refunded,
     PartiallyRefunded,
+}
+
+impl PaymentStatus {
+    /// The exact `payment_status` label this variant binds through sqlx;
+    /// see [`super::lifecycle::OrderStatus::as_label`].
+    /// `partially_refunded` keeps its underscore (#137).
+    pub fn as_label(&self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Authorized => "authorized",
+            Self::Paid => "paid",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+            Self::Refunded => "refunded",
+            Self::PartiallyRefunded => "partially_refunded",
+        }
+    }
 }
 
 /// Order query filter
@@ -140,6 +184,9 @@ pub struct CreateOrderItem {
     pub price: Decimal,
     pub tax_amount: Decimal,
     pub skip_inventory_reservation: bool,
+    /// Effective pack size (units per pack) for this line; quantity counts
+    /// packs, inventory reservation converts to units (quantity * pack_size).
+    pub pack_size: i32,
 }
 
 impl CreateOrderItem {
@@ -157,6 +204,7 @@ impl CreateOrderItem {
             price,
             tax_amount,
             skip_inventory_reservation: false,
+            pack_size: 1,
         }
     }
 }

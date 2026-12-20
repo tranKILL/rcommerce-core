@@ -1,10 +1,28 @@
+// Copyright (C) 2026 PDG Global Limited (Hong Kong)
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// This file is part of rCommerce.
+//
+// rCommerce is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published
+// by the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// rCommerce is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with rCommerce.  If not, see <https://www.gnu.org/licenses/>.
+
 use std::sync::Arc;
 use uuid::Uuid;
 
 use crate::{
     models::{
-        CreateProductRequest, Product, ProductFilter, ProductImage, ProductOption,
-        ProductOptionValue, ProductVariant, UpdateProductRequest,
+        CreateProductRequest, CreateVariantRequest, Product, ProductFilter, ProductImage,
+        ProductOption, ProductOptionValue, ProductVariant, UpdateProductRequest,
     },
     repository::traits::ProductRepositoryTrait,
     repository::ProductRepository,
@@ -26,6 +44,11 @@ impl ProductService {
 
     /// Create a new product
     pub async fn create_product(&self, request: CreateProductRequest) -> Result<Product> {
+        // Sanitise trusted-markup fields; renderers insert them as raw HTML.
+        let mut request = request;
+        request.description = crate::html_sanitize::sanitize_opt_html(&request.description);
+        request.seo_description = crate::html_sanitize::sanitize_opt_html(&request.seo_description);
+
         // Validate request
         if request.title.is_empty() {
             return Err(Error::validation("Product title cannot be empty"));
@@ -44,6 +67,50 @@ impl ProductService {
         let product = self.repository.create_with_request(request).await?;
 
         Ok(product)
+    }
+
+    /// Create a product option (e.g. "Size"). Validation + persistence live in
+    /// the repository so the CLI and any admin-API route share the same checks.
+    pub async fn create_option(
+        &self,
+        product_id: Uuid,
+        name: &str,
+        position: i32,
+    ) -> Result<ProductOption> {
+        self.repository
+            .create_option(product_id, name, position)
+            .await
+    }
+
+    /// Create a product variant (validated, transactional).
+    pub async fn create_variant(&self, request: CreateVariantRequest) -> Result<ProductVariant> {
+        self.repository.create_variant(request).await
+    }
+
+    /// Attach an option value to a variant, validating option+variant belong to
+    /// the product and the combination stays unique.
+    pub async fn create_option_value(
+        &self,
+        product_id: Uuid,
+        option_id: Uuid,
+        variant_id: Uuid,
+        value: &str,
+    ) -> Result<ProductOptionValue> {
+        self.repository
+            .create_option_value(product_id, option_id, variant_id, value)
+            .await
+    }
+
+    /// Create a variant with its option values in one transaction (the path that
+    /// makes a variable product's variant selectable and addable to cart).
+    pub async fn create_variant_with_options(
+        &self,
+        request: CreateVariantRequest,
+        option_values: &[(String, String)],
+    ) -> Result<(ProductVariant, Vec<ProductOptionValue>)> {
+        self.repository
+            .create_variant_with_options(request, option_values)
+            .await
     }
 
     /// Get product by ID with variants and images

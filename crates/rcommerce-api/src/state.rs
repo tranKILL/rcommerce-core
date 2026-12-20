@@ -1,3 +1,21 @@
+// Copyright (C) 2026 PDG Global Limited (Hong Kong)
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// This file is part of rCommerce.
+//
+// rCommerce is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published
+// by the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// rCommerce is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with rCommerce.  If not, see <https://www.gnu.org/licenses/>.
+
 use std::sync::Arc;
 
 use rcommerce_core::cache::RedisPool;
@@ -54,13 +72,68 @@ pub struct AppStateParams {
     /// Rate limiting / client-IP configuration used for the AppState-owned
     /// limiters. Defaults apply unless overridden via `with_rate_limiting`.
     pub rate_limiting: rcommerce_core::config::RateLimitConfig,
+    /// `payment.test_mode`: true only on test/dev configurations. Outgoing
+    /// webhook tests may use plain http only when this is true.
+    pub payment_test_mode: bool,
+    /// `[disposable_email]`: refusal of new customer addresses on disposable
+    /// domains. On by default (also in tests built with `new`).
+    pub disposable_email: rcommerce_core::config::DisposableEmailConfig,
+    /// `[turnstile]`: the sign-up/contact bot-check verifier. Off by default
+    /// (also in tests built with `new`); override with `with_turnstile` or
+    /// `with_turnstile_service`.
+    pub turnstile: Arc<rcommerce_core::turnstile::TurnstileService>,
+    /// `[admin]`: browser admin session lifetimes and the admin app's origin
+    /// (defaults in `new`: no origin, so cookie sessions are off).
+    pub admin: rcommerce_core::config::AdminConfig,
 }
 
 impl AppStateParams {
+    /// Set the browser admin session lifetimes and origin from `[admin]`
+    /// (used by the real servers; tests get the defaults from `new`).
+    pub fn with_admin(mut self, config: rcommerce_core::config::AdminConfig) -> Self {
+        self.admin = config;
+        self
+    }
+
     /// Override the rate limiting configuration (used by the real servers;
     /// tests get the defaults from `new`).
     pub fn with_rate_limiting(mut self, config: rcommerce_core::config::RateLimitConfig) -> Self {
         self.rate_limiting = config;
+        self
+    }
+
+    /// Set `payment.test_mode` (used by the real servers; tests get false,
+    /// the production default, from `new`).
+    pub fn with_payment_test_mode(mut self, test_mode: bool) -> Self {
+        self.payment_test_mode = test_mode;
+        self
+    }
+
+    /// Set the disposable e-mail domain policy (`[disposable_email]`).
+    pub fn with_disposable_email(
+        mut self,
+        config: rcommerce_core::config::DisposableEmailConfig,
+    ) -> Self {
+        self.disposable_email = config;
+        self
+    }
+
+    /// Set the Turnstile bot check from `[turnstile]` config (used by the real
+    /// servers; tests get the disabled default from `new`).
+    pub fn with_turnstile(mut self, config: rcommerce_core::config::TurnstileConfig) -> Self {
+        self.turnstile = Arc::new(rcommerce_core::turnstile::TurnstileService::from_config(
+            &config,
+        ));
+        self
+    }
+
+    /// Override the Turnstile verifier directly (tests point it at a local
+    /// fake siteverify; production uses `with_turnstile`).
+    pub fn with_turnstile_service(
+        mut self,
+        service: Arc<rcommerce_core::turnstile::TurnstileService>,
+    ) -> Self {
+        self.turnstile = service;
         self
     }
 }
@@ -120,6 +193,12 @@ impl AppStateParams {
             default_currency,
             airwallex_config,
             rate_limiting: rcommerce_core::config::RateLimitConfig::default(),
+            payment_test_mode: false,
+            disposable_email: Default::default(),
+            turnstile: Arc::new(rcommerce_core::turnstile::TurnstileService::from_config(
+                &rcommerce_core::config::TurnstileConfig::default(),
+            )),
+            admin: Default::default(),
         }
     }
 }
@@ -150,6 +229,10 @@ pub struct AppState {
     pub auth_rate_limiter: AuthRateLimiter,
     /// Contact-form submissions per client IP, independent of auth limits.
     pub contact_rate_limiter: AuthRateLimiter,
+    /// Cart add/update attempts per client IP (30/min), on top of the general
+    /// limiter. Per IP, not per cart: fresh guest carts must not reset it.
+    /// Bounds binary-search stock probing — every attempt costs budget.
+    pub cart_rate_limiter: AuthRateLimiter,
     /// Trusted-proxy-aware client IP resolver (rate limiting, login
     /// throttling, API-key audit).
     pub client_ip_resolver: ClientIpResolver,
@@ -194,6 +277,15 @@ pub struct AppState {
     pub accounting: rcommerce_core::config::AccountingConfig,
     /// Store base currency for new carts (ISO code, e.g. "USD", "AUD")
     pub default_currency: String,
+    /// `payment.test_mode`: outgoing webhook tests may use plain http only
+    /// when this is true (production configurations set false).
+    pub payment_test_mode: bool,
+    /// Disposable e-mail domain policy, checked wherever a customer offers a
+    /// new address (registration, checkout, newsletter, contact form).
+    pub disposable_email: Arc<rcommerce_core::disposable_email::DisposableEmailPolicy>,
+    /// Turnstile bot-check verifier for the public sign-up and contact forms
+    /// (`[turnstile]`, off by default).
+    pub turnstile: Arc<rcommerce_core::turnstile::TurnstileService>,
     /// Airwallex settlement reconciliation client (None when unconfigured)
     pub settlement_sync: Option<Arc<rcommerce_core::accounting::SettlementSync>>,
     /// Elasticsearch catalogue search (`[search] engine = "elasticsearch"`);
@@ -215,6 +307,13 @@ pub struct AppState {
     /// Where addresses are, for the suspicious sign-in checks
     /// (`[security.suspicious_login] geoip_path`); `Nowhere` without a database
     pub places: Arc<dyn rcommerce_core::services::sign_in_risk::Locate>,
+    /// Idle/absolute limits of browser admin sessions (`[admin]`)
+    pub admin_session_policy: rcommerce_core::services::admin_session::SessionPolicy,
+    /// `admin.origin`, normalised. None: cookie admin sessions are disabled
+    /// (sign-in refused, cookie not honoured).
+    pub admin_origin: Option<String>,
+    /// Two-factor sign-in settings for browser admin sessions (`[admin]`)
+    pub admin_two_factor: AdminTwoFactorSettings,
 }
 
 /// Authenticator-app key and passkey relying party from `[security]`; a bad setting
@@ -238,6 +337,45 @@ fn two_factor_settings(
     (key, passkeys)
 }
 
+/// `[admin]` two-factor settings, resolved once at startup
+#[derive(Clone, Debug)]
+pub struct AdminTwoFactorSettings {
+    /// Key sealing TOTP secrets (`admin.totp_key`). None: enrolment and code
+    /// checks are refused with `two_factor_unavailable`.
+    pub key: Option<rcommerce_core::services::admin_two_factor::TotpKey>,
+    /// `admin.require_2fa`
+    pub require: bool,
+    /// `issuer` of the otpauth URI: the accounting store name, else
+    /// "rCommerce"
+    pub issuer: String,
+}
+
+impl AdminTwoFactorSettings {
+    pub fn from_config(
+        admin: &rcommerce_core::config::AdminConfig,
+        accounting: &rcommerce_core::config::AccountingConfig,
+    ) -> Self {
+        // Server startup validates the key; a hand-built state with an
+        // invalid one runs without (enrolment refused), never with a guess.
+        let key = admin.totp_key().unwrap_or_else(|e| {
+            tracing::error!("Ignoring invalid admin TOTP key: {}", e);
+            None
+        });
+        let issuer = accounting
+            .store_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .unwrap_or(rcommerce_core::services::admin_two_factor::DEFAULT_ISSUER)
+            .to_string();
+        Self {
+            key,
+            require: admin.require_2fa,
+            issuer,
+        }
+    }
+}
+
 impl AppState {
     /// The till's terminal transactions
     pub fn pos_terminals(&self) -> rcommerce_core::services::pos::Terminals {
@@ -254,6 +392,10 @@ impl AppState {
         let auth_rate_limiter = AuthRateLimiter::new(5, 60, rate_limiting.max_tracked_ips.max(1));
         let contact_rate_limiter =
             AuthRateLimiter::new(5, 60 * 60, rate_limiting.max_tracked_ips.max(1));
+        // Cart add/update: 30 attempts per minute per IP. A halving probe
+        // needs ~16 requests per product; this makes sustained probing
+        // expensive without touching normal shopping.
+        let cart_rate_limiter = AuthRateLimiter::new(30, 60, rate_limiting.max_tracked_ips.max(1));
 
         // Trusted-proxy-aware client IP resolution. Server startup validates
         // the configured CIDRs before AppState is built; this fallback only
@@ -369,6 +511,9 @@ impl AppState {
         let pool = params.db.pool().clone();
         let (totp_key, passkeys) = two_factor_settings(&params.auth_service);
 
+        let admin_two_factor =
+            AdminTwoFactorSettings::from_config(&params.admin, &params.accounting);
+
         Self {
             product_service: params.product_service,
             customer_service: params.customer_service,
@@ -391,6 +536,7 @@ impl AppState {
             redis: params.redis,
             auth_rate_limiter,
             contact_rate_limiter,
+            cart_rate_limiter,
             client_ip_resolver,
             login_throttle,
             dummy_password_hash,
@@ -434,6 +580,13 @@ impl AppState {
             price_lists: rcommerce_core::services::price_list_service::PriceListService::new(pool),
             accounting: params.accounting,
             default_currency: params.default_currency,
+            payment_test_mode: params.payment_test_mode,
+            disposable_email: Arc::new(
+                rcommerce_core::disposable_email::DisposableEmailPolicy::from_config(
+                    &params.disposable_email,
+                ),
+            ),
+            turnstile: params.turnstile.clone(),
             settlement_sync,
             catalog_search: None,
             store_slug: "default".to_string(),
@@ -443,6 +596,10 @@ impl AppState {
             passkeys,
             push: None,
             places: Arc::new(rcommerce_core::services::sign_in_risk::Nowhere),
+            admin_session_policy:
+                rcommerce_core::services::admin_session::SessionPolicy::from_config(&params.admin),
+            admin_origin: params.admin.normalized_origin(),
+            admin_two_factor,
         }
     }
 }

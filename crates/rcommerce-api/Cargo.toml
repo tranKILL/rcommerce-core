@@ -16,6 +16,9 @@ path = "src/lib.rs"
 default = []
 # letsencrypt feature disabled by default for cross-compilation compatibility
 letsencrypt = ["dep:rustls-acme", "dep:futures"]
+# Allows payment.test_mode to register the mock payment gateway. Development
+# and test tooling only; never enable for a release build.
+mock-gateway = ["rcommerce-core/mock-gateway"]
 
 [dependencies]
 # Core library
@@ -101,10 +104,15 @@ rcgen = "0.14"
 
 # For E2E tests
 [dev-dependencies]
+# The test suites register the mock gateway in-process.
+rcommerce-core = { path = "../rcommerce-core", features = ["mock-gateway"] }
 # Additional test dependencies
 # A software passkey for the WebAuthn tests (no OpenSSL)
 webauthn-authenticator-rs = { version = "0.6.2", features = ["softpasskey"] }
 async-trait = { workspace = true }
+jsonwebtoken = { workspace = true }
+# Seed legacy-format password hashes in the rehash-on-login pin
+bcrypt = "0.19"
 redis = { workspace = true }
 rand = { workspace = true }
 once_cell = { workspace = true }

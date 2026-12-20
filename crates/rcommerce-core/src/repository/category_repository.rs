@@ -1,3 +1,21 @@
+// Copyright (C) 2026 PDG Global Limited (Hong Kong)
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// This file is part of rCommerce.
+//
+// rCommerce is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published
+// by the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// rCommerce is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with rCommerce.  If not, see <https://www.gnu.org/licenses/>.
+
 //! Product category repository for database operations
 
 use async_trait::async_trait;
@@ -429,7 +447,8 @@ impl CategoryRepository for PostgresCategoryRepository {
 mod tests {
     use super::*;
 
-    /// DB-backed tests: require PostgreSQL via TEST_DATABASE_URL; skipped without it
+    /// DB-backed tests: require PostgreSQL via TEST_DATABASE_URL; skipped
+    /// without it locally, failed without it in CI (see `skip_db_test`).
     async fn test_pool() -> Option<sqlx::PgPool> {
         let url = std::env::var("TEST_DATABASE_URL")
             .unwrap_or_else(|_| "postgres://postgres@localhost:5432/rcommerce_scratch".to_string());
@@ -440,12 +459,12 @@ mod tests {
         {
             Ok(pool) => pool,
             Err(e) => {
-                eprintln!("Skipping DB test: cannot connect to {url}: {e}");
+                crate::skip_db_test(format!("cannot connect to {url}: {e}"));
                 return None;
             }
         };
         if let Err(e) = crate::ensure_test_migrations(&pool).await {
-            eprintln!("Skipping DB test: migration failed: {e}");
+            crate::skip_db_test(format!("migration failed: {e}"));
             return None;
         }
         Some(pool)

@@ -1,3 +1,21 @@
+// Copyright (C) 2026 PDG Global Limited (Hong Kong)
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// This file is part of rCommerce.
+//
+// rCommerce is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published
+// by the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// rCommerce is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with rCommerce.  If not, see <https://www.gnu.org/licenses/>.
+
 //! API Key Scope and Permission System
 //!
 //! This module provides granular permission control for API keys.
@@ -255,9 +273,13 @@ impl ScopeChecker {
         self.can(resource, Action::Write)
     }
 
-    /// Check if has admin access
+    /// Check if has admin access. Only the GLOBAL admin scope counts: a
+    /// resource-scoped admin (e.g. `products:admin`) must not pass checks
+    /// meant for a full administrator.
     pub fn is_admin(&self) -> bool {
-        self.scopes.iter().any(|s| s.action == Action::Admin)
+        self.scopes
+            .iter()
+            .any(|s| s.resource.is_none() && s.action == Action::Admin)
     }
 
     /// Get all scopes as strings
@@ -344,6 +366,31 @@ pub mod presets {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_is_admin_requires_the_global_admin_scope() {
+        // The global "admin" scope is a real admin
+        let checker = ScopeChecker::new(&["admin".to_string()]).unwrap();
+        assert!(checker.is_admin());
+
+        // A resource-scoped admin is NOT a full admin
+        let checker = ScopeChecker::new(&["products:admin".to_string()]).unwrap();
+        assert!(
+            !checker.is_admin(),
+            "products:admin must not pass a full-admin check"
+        );
+
+        // Even alongside write scopes, resource admin stays non-admin
+        let checker =
+            ScopeChecker::new(&["orders:write".to_string(), "products:admin".to_string()]).unwrap();
+        assert!(!checker.is_admin());
+
+        // Resource admin still administers its own resource
+        let checker = ScopeChecker::new(&["products:admin".to_string()]).unwrap();
+        assert!(checker.can(Resource::Products, Action::Admin));
+        assert!(checker.can(Resource::Products, Action::Write));
+        assert!(!checker.can(Resource::Orders, Action::Write));
+    }
 
     #[test]
     fn test_scope_parsing() {

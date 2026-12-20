@@ -1,3 +1,21 @@
+// Copyright (C) 2026 PDG Global Limited (Hong Kong)
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// This file is part of rCommerce.
+//
+// rCommerce is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published
+// by the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// rCommerce is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with rCommerce.  If not, see <https://www.gnu.org/licenses/>.
+
 //! WooCommerce-compatible customer endpoints.
 //!
 //! GET /wp-json/wc/v3/customers
@@ -15,6 +33,8 @@ use crate::state::AppState;
 
 use super::pagination;
 use super::types::*;
+use rcommerce_core::repository::postgres::customer_repository::ADDRESS_COLUMNS;
+use rcommerce_core::repository::postgres::customer_repository::CUSTOMER_COLUMNS;
 
 #[derive(Debug, Deserialize, Default)]
 pub struct CustomerListParams {
@@ -82,18 +102,23 @@ fn map_customer(
 /// GET /wp-json/wc/v3/customers
 pub async fn list_customers(
     State(state): State<AppState>,
-    Extension(_auth): Extension<ApiKeyAuth>,
+    Extension(auth): Extension<ApiKeyAuth>,
     Query(params): Query<CustomerListParams>,
 ) -> Response {
+    if let Some(refusal) = super::require_read(&auth, rcommerce_core::services::Resource::Customers)
+    {
+        return refusal.into_response();
+    }
     let (page, per_page) = pagination::parse_pagination(params.page, params.per_page);
 
-    let customers = sqlx::query_as::<_, rcommerce_core::models::Customer>(
-        "SELECT * FROM customers ORDER BY created_at DESC LIMIT $1 OFFSET $2",
-    )
-    .bind(per_page)
-    .bind(pagination::offset(page, per_page))
-    .fetch_all(state.db.pool())
-    .await;
+    let customers =
+        sqlx::query_as::<_, rcommerce_core::models::Customer>(sqlx::AssertSqlSafe(format!(
+            "SELECT {CUSTOMER_COLUMNS} FROM customers ORDER BY created_at DESC LIMIT $1 OFFSET $2"
+        )))
+        .bind(per_page)
+        .bind(pagination::offset(page, per_page))
+        .fetch_all(state.db.pool())
+        .await;
 
     let customers = match customers {
         Ok(c) => c,
@@ -114,9 +139,9 @@ pub async fn list_customers(
 
     let mut wc_customers = Vec::new();
     for customer in &customers {
-        let addresses = sqlx::query_as::<_, rcommerce_core::models::Address>(
-            "SELECT * FROM addresses WHERE customer_id = $1",
-        )
+        let addresses = sqlx::query_as::<_, rcommerce_core::models::Address>(sqlx::AssertSqlSafe(
+            format!("SELECT {ADDRESS_COLUMNS} FROM addresses WHERE customer_id = $1"),
+        ))
         .bind(customer.id)
         .fetch_all(state.db.pool())
         .await
@@ -140,9 +165,13 @@ pub async fn list_customers(
 /// GET /wp-json/wc/v3/customers/:id
 pub async fn get_customer(
     State(state): State<AppState>,
-    Extension(_auth): Extension<ApiKeyAuth>,
+    Extension(auth): Extension<ApiKeyAuth>,
     Path(id): Path<String>,
 ) -> Response {
+    if let Some(refusal) = super::require_read(&auth, rcommerce_core::services::Resource::Customers)
+    {
+        return refusal.into_response();
+    }
     let customer_id = match uuid::Uuid::parse_str(&id) {
         Ok(uuid) => uuid,
         Err(_) => {
@@ -154,9 +183,9 @@ pub async fn get_customer(
         }
     };
 
-    let customer = sqlx::query_as::<_, rcommerce_core::models::Customer>(
-        "SELECT * FROM customers WHERE id = $1",
-    )
+    let customer = sqlx::query_as::<_, rcommerce_core::models::Customer>(sqlx::AssertSqlSafe(
+        format!("SELECT {CUSTOMER_COLUMNS} FROM customers WHERE id = $1"),
+    ))
     .bind(customer_id)
     .fetch_optional(state.db.pool())
     .await;
@@ -180,9 +209,9 @@ pub async fn get_customer(
         }
     };
 
-    let addresses = sqlx::query_as::<_, rcommerce_core::models::Address>(
-        "SELECT * FROM addresses WHERE customer_id = $1",
-    )
+    let addresses = sqlx::query_as::<_, rcommerce_core::models::Address>(sqlx::AssertSqlSafe(
+        format!("SELECT {ADDRESS_COLUMNS} FROM addresses WHERE customer_id = $1"),
+    ))
     .bind(customer.id)
     .fetch_all(state.db.pool())
     .await

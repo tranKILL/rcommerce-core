@@ -1,9 +1,28 @@
+// Copyright (C) 2026 PDG Global Limited (Hong Kong)
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// This file is part of rCommerce.
+//
+// rCommerce is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published
+// by the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// rCommerce is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with rCommerce.  If not, see <https://www.gnu.org/licenses/>.
+
 use rust_decimal::Decimal;
+use std::collections::HashMap;
 use uuid::Uuid;
 
 use crate::inventory::{
     InventoryConfig, InventoryLevel, InventoryLocation, LocationInventory, ProductInventory,
-    StockMovement, StockReservation,
+    ReservationStatus, StockMovement, StockReservation,
 };
 use crate::repository::Database;
 use crate::{Error, Result};
@@ -11,6 +30,26 @@ use crate::{Error, Result};
 pub struct InventoryService {
     db: Database,
     config: InventoryConfig,
+}
+
+/// Outcome of a release attempt on one reservation.
+///
+/// `changed` is true when the claim's status or quantity moved (including a
+/// status-only flip of an ACTIVE/EXPIRED claim, which moves no stock).
+/// `units_moved` is how many units of physical stock the restock actually
+/// moved under the row lock — the caller's requested quantity clamped to the
+/// reservation's remaining quantity. Callers that mirror the restock elsewhere
+/// (products count, stock movement) must use THIS number, not their snapshot.
+pub struct ReleaseOutcome {
+    pub changed: bool,
+    pub units_moved: i32,
+}
+
+impl ReleaseOutcome {
+    const UNCHANGED: ReleaseOutcome = ReleaseOutcome {
+        changed: false,
+        units_moved: 0,
+    };
 }
 
 impl Clone for InventoryService {
@@ -105,10 +144,11 @@ impl InventoryService {
         let available = i32::try_from((on_hand - held).max(0)).unwrap_or(i32::MAX);
 
         if available < reservation.quantity {
-            return Err(Error::validation(format!(
-                "Insufficient stock. Available: {}, Requested: {}",
-                available, reservation.quantity
-            )));
+            // Exact counts are internal: the customer-facing error must not
+            // reveal how many units are on hand (competition probes).
+            return Err(Error::validation(
+                "Not enough stock for the requested quantity",
+            ));
         }
 
         // Create reservation
@@ -138,27 +178,249 @@ impl InventoryService {
         Ok(reservation)
     }
 
-    /// Release reserved stock
-    pub async fn release_reservation(&self, reservation_id: uuid::Uuid) -> Result<bool> {
-        let result = sqlx::query("UPDATE stock_reservations SET status = 'released' WHERE id = $1")
-            .bind(reservation_id)
-            .execute(self.db.pool())
+    /// Release a reservation's claim on stock, restocking `quantity` units.
+    ///
+    /// This is the SINGLE restock authority for reservation-backed stock:
+    /// for a COMMITTED reservation it returns the units to
+    /// `available_quantity` and decrements `reserved_quantity` by the same
+    /// amount, atomically with the status change, so the invariant
+    /// `reserved_quantity == SUM(quantity) of committed reservations` holds.
+    /// The row is locked FOR UPDATE and the restock is guarded on
+    /// `status = 'committed'`, so a release fires exactly once — a second
+    /// release (or one after fulfillment) is a no-op, never a double restock.
+    ///
+    /// A partial release (`quantity` < the reservation's remaining quantity)
+    /// restocks and decrements only that many units and leaves the reservation
+    /// committed for the rest. A full release transitions it to `released`.
+    /// ACTIVE/EXPIRED reservations never moved stock, so releasing them just
+    /// flips the status (no level change). `quantity` is clamped to the
+    /// remaining quantity; the `quantity > 0` CHECK means a full release
+    /// transitions the status rather than zeroing the column.
+    pub async fn release_reservation(
+        &self,
+        reservation_id: uuid::Uuid,
+        quantity: i32,
+    ) -> Result<bool> {
+        let mut tx = self.db.pool().begin().await?;
+        let outcome = self
+            .release_reservation_on(reservation_id, quantity, &mut tx)
             .await?;
+        tx.commit().await?;
+        Ok(outcome.changed)
+    }
 
-        Ok(result.rows_affected() > 0)
+    /// Transaction-aware core of [`Self::release_reservation`]: runs the
+    /// balanced restock on the caller's connection so it can join an existing
+    /// transaction (e.g. `reconcile_order_refund`'s atomic rollback). The
+    /// restock logic lives here only — release is the single restock authority.
+    /// Returns whether the claim changed and the units actually moved.
+    pub async fn release_reservation_on(
+        &self,
+        reservation_id: uuid::Uuid,
+        quantity: i32,
+        conn: &mut sqlx::PgConnection,
+    ) -> Result<ReleaseOutcome> {
+        let reservation = sqlx::query_as::<_, StockReservation>(
+            "SELECT * FROM stock_reservations WHERE id = $1 FOR UPDATE",
+        )
+        .bind(reservation_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+        let Some(reservation) = reservation else {
+            return Ok(ReleaseOutcome::UNCHANGED);
+        };
+        match reservation.status {
+            ReservationStatus::Committed => {
+                let units = quantity.min(reservation.quantity);
+                if units <= 0 {
+                    return Ok(ReleaseOutcome::UNCHANGED);
+                }
+                let updated = sqlx::query(
+                    r#"
+                    UPDATE inventory_levels
+                    SET available_quantity = available_quantity + $1,
+                        reserved_quantity = reserved_quantity - $1,
+                        updated_at = NOW()
+                    WHERE product_id = $2 AND location_id = $3
+                        AND variant_id IS NOT DISTINCT FROM $4
+                    "#,
+                )
+                .bind(units)
+                .bind(reservation.product_id)
+                .bind(reservation.location_id)
+                .bind(reservation.variant_id)
+                .execute(&mut *conn)
+                .await?;
+                if updated.rows_affected() == 0 {
+                    tracing::warn!(
+                        reservation_id = %reservation_id,
+                        product_id = %reservation.product_id,
+                        variant_id = ?reservation.variant_id,
+                        location_id = %reservation.location_id,
+                        quantity = units,
+                        "release_reservation matched no inventory_levels row; \
+                         claim left committed so no phantom restock is logged"
+                    );
+                    return Ok(ReleaseOutcome::UNCHANGED);
+                }
+                if units >= reservation.quantity {
+                    sqlx::query(
+                        "UPDATE stock_reservations SET status = 'released', updated_at = NOW() WHERE id = $1",
+                    )
+                    .bind(reservation_id)
+                    .execute(&mut *conn)
+                    .await?;
+                } else {
+                    sqlx::query(
+                        "UPDATE stock_reservations SET quantity = quantity - $1, updated_at = NOW() WHERE id = $2",
+                    )
+                    .bind(units)
+                    .bind(reservation_id)
+                    .execute(&mut *conn)
+                    .await?;
+                }
+                Ok(ReleaseOutcome {
+                    changed: true,
+                    units_moved: units,
+                })
+            }
+            ReservationStatus::Active | ReservationStatus::Expired => {
+                sqlx::query(
+                    "UPDATE stock_reservations SET status = 'released', updated_at = NOW() WHERE id = $1",
+                )
+                .bind(reservation_id)
+                .execute(&mut *conn)
+                .await?;
+                Ok(ReleaseOutcome {
+                    changed: true,
+                    units_moved: 0,
+                })
+            }
+            ReservationStatus::Released | ReservationStatus::Fulfilled => {
+                Ok(ReleaseOutcome::UNCHANGED)
+            }
+        }
+    }
+
+    /// End a committed reservation's claim because the goods were fulfilled.
+    ///
+    /// Unlike a release, fulfillment does NOT restock: the units already left
+    /// `available_quantity` at commit and now physically leave, so only
+    /// `reserved_quantity` drops (available unchanged). Guarded on
+    /// `status = 'committed'` and locked FOR UPDATE so it fires once. A partial
+    /// fulfillment decrements only `quantity` units and leaves the rest
+    /// committed; a full fulfillment transitions the reservation to `fulfilled`.
+    pub async fn fulfill_reservation(
+        &self,
+        reservation_id: uuid::Uuid,
+        quantity: i32,
+    ) -> Result<bool> {
+        let mut tx = self.db.pool().begin().await?;
+        let fulfilled = self
+            .fulfill_reservation_on(reservation_id, quantity, &mut tx)
+            .await?;
+        tx.commit().await?;
+        Ok(fulfilled)
+    }
+
+    /// Transaction-aware core of [`Self::fulfill_reservation`]: ends a shipped
+    /// claim on the caller's connection so it can join an existing transaction
+    /// (e.g. the manual-fulfillment route). Only `reserved_quantity` drops;
+    /// available is unchanged. Guarded on `status='committed'` + FOR UPDATE so
+    /// it fires once. If the levels row is missing it returns false WITHOUT
+    /// flipping the status, so the claim (and the invariant) stays intact.
+    pub async fn fulfill_reservation_on(
+        &self,
+        reservation_id: uuid::Uuid,
+        quantity: i32,
+        conn: &mut sqlx::PgConnection,
+    ) -> Result<bool> {
+        let reservation = sqlx::query_as::<_, StockReservation>(
+            "SELECT * FROM stock_reservations WHERE id = $1 FOR UPDATE",
+        )
+        .bind(reservation_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+        let Some(reservation) = reservation else {
+            return Ok(false);
+        };
+        if reservation.status != ReservationStatus::Committed {
+            return Ok(false);
+        }
+        let units = quantity.min(reservation.quantity);
+        if units <= 0 {
+            return Ok(false);
+        }
+        let updated = sqlx::query(
+            r#"
+            UPDATE inventory_levels
+            SET reserved_quantity = reserved_quantity - $1,
+                updated_at = NOW()
+            WHERE product_id = $2 AND location_id = $3
+                AND variant_id IS NOT DISTINCT FROM $4
+            "#,
+        )
+        .bind(units)
+        .bind(reservation.product_id)
+        .bind(reservation.location_id)
+        .bind(reservation.variant_id)
+        .execute(&mut *conn)
+        .await?;
+        if updated.rows_affected() == 0 {
+            tracing::warn!(
+                reservation_id = %reservation_id,
+                product_id = %reservation.product_id,
+                variant_id = ?reservation.variant_id,
+                location_id = %reservation.location_id,
+                quantity = units,
+                "fulfill_reservation matched no inventory_levels row; \
+                 claim left committed so reserved stays consistent"
+            );
+            return Ok(false);
+        }
+        if units >= reservation.quantity {
+            sqlx::query(
+                "UPDATE stock_reservations SET status = 'fulfilled', updated_at = NOW() WHERE id = $1",
+            )
+            .bind(reservation_id)
+            .execute(&mut *conn)
+            .await?;
+        } else {
+            sqlx::query(
+                "UPDATE stock_reservations SET quantity = quantity - $1, updated_at = NOW() WHERE id = $2",
+            )
+            .bind(units)
+            .bind(reservation_id)
+            .execute(&mut *conn)
+            .await?;
+        }
+        Ok(true)
     }
 
     /// Commit reserved stock (finalize the reservation)
     pub async fn commit_reservation(&self, reservation_id: uuid::Uuid) -> Result<bool> {
-        let reservation = self
-            .get_reservation(reservation_id)
-            .await?
-            .ok_or_else(|| Error::not_found("Reservation not found"))?;
+        let mut tx = self.db.pool().begin().await?;
+        // Lock the row and commit only an ACTIVE reservation: a cancel racing
+        // payment may already have released it, and a released/fulfilled claim
+        // must not be committed onto a cancelled order.
+        let reservation = sqlx::query_as::<_, StockReservation>(
+            "SELECT * FROM stock_reservations WHERE id = $1 AND status = 'active' FOR UPDATE",
+        )
+        .bind(reservation_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(reservation) = reservation else {
+            tracing::info!(
+                reservation_id = %reservation_id,
+                "commit_reservation found no active reservation; nothing committed"
+            );
+            return Ok(false);
+        };
 
         // Update inventory levels
         let result = sqlx::query(
             r#"
-            UPDATE inventory_levels 
+            UPDATE inventory_levels
             SET available_quantity = available_quantity - $1,
                 reserved_quantity = reserved_quantity + $1
             WHERE product_id = $2 AND location_id = $3
@@ -169,15 +431,13 @@ impl InventoryService {
         .bind(reservation.product_id)
         .bind(reservation.location_id)
         .bind(reservation.variant_id)
-        .execute(self.db.pool())
+        .execute(&mut *tx)
         .await?;
 
-        // Mark reservation as committed
-        sqlx::query("UPDATE stock_reservations SET status = 'committed' WHERE id = $1")
-            .bind(reservation_id)
-            .execute(self.db.pool())
-            .await?;
-
+        // If no level row matched, leave the reservation ACTIVE rather than
+        // committing it: release and fulfil refuse to flip a claim whose level
+        // row is missing, so a committed claim here could never clear and would
+        // be flagged by the drift report forever.
         if result.rows_affected() == 0 {
             tracing::warn!(
                 reservation_id = %reservation_id,
@@ -186,12 +446,21 @@ impl InventoryService {
                 location_id = %reservation.location_id,
                 quantity = reservation.quantity,
                 "commit_reservation matched no inventory_levels row; \
-                 reservation committed but stock was not decremented \
-                 (e.g. NULL-variant reservation on a variants-only product)"
+                 reservation left active so it cannot become a stuck committed claim"
             );
+            return Ok(false);
         }
 
-        Ok(result.rows_affected() > 0)
+        // Mark reservation as committed
+        sqlx::query(
+            "UPDATE stock_reservations SET status = 'committed', updated_at = NOW() WHERE id = $1 AND status = 'active'",
+        )
+        .bind(reservation_id)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        Ok(true)
     }
 
     /// Update inventory levels (receiving new stock)
@@ -214,36 +483,44 @@ impl InventoryService {
         quantity: i32,
         cost_per_unit: Option<Decimal>,
     ) -> Result<StockMovement> {
-        let updated = sqlx::query(
+        let mut tx = self.db.pool().begin().await?;
+        // #124: lock the product row BEFORE the level write, the same order
+        // as every other product+level writer. The level and movement INSERTs
+        // take FK KEY SHARE locks on products: without this lock a receipt
+        // racing a product-lock holder (admin edit, import, refund) can
+        // deadlock — the receipt's uncommitted level insert blocks the
+        // holder's level-row lock while its FK check waits on the holder's
+        // product lock. One transaction also makes the level add and its
+        // movement record atomic. A deleted product fails not_found (its
+        // level rows cascade-deleted with it).
+        let found: Option<(uuid::Uuid,)> =
+            sqlx::query_as("SELECT id FROM products WHERE id = $1 FOR NO KEY UPDATE")
+                .bind(product_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if found.is_none() {
+            return Err(Error::not_found("Product not found"));
+        }
+        // One upsert so two concurrent first receipts cannot both insert a
+        // level row: the NULL-safe unique index (migration 028) turns the
+        // second insert into an add on the existing row. The conflict target
+        // must match the index expression exactly.
+        sqlx::query(
             r#"
-            UPDATE inventory_levels
-            SET available_quantity = available_quantity + $3,
-                updated_at = NOW()
-            WHERE product_id = $1 AND location_id = $2 AND variant_id IS NOT DISTINCT FROM $4
+            INSERT INTO inventory_levels (id, product_id, variant_id, location_id, available_quantity, incoming_quantity)
+            VALUES ($1, $2, $3, $4, $5, 0)
+            ON CONFLICT (product_id, COALESCE(variant_id, '00000000-0000-0000-0000-000000000000'), location_id)
+            DO UPDATE SET available_quantity = inventory_levels.available_quantity + EXCLUDED.available_quantity,
+                          updated_at = NOW()
             "#,
         )
+        .bind(uuid::Uuid::new_v4())
         .bind(product_id)
+        .bind(variant_id)
         .bind(location_id)
         .bind(quantity)
-        .bind(variant_id)
-        .execute(self.db.pool())
+        .execute(&mut *tx)
         .await?;
-
-        if updated.rows_affected() == 0 {
-            sqlx::query(
-                r#"
-                INSERT INTO inventory_levels (id, product_id, variant_id, location_id, available_quantity, incoming_quantity)
-                VALUES ($1, $2, $3, $4, $5, 0)
-                "#,
-            )
-            .bind(uuid::Uuid::new_v4())
-            .bind(product_id)
-            .bind(variant_id)
-            .bind(location_id)
-            .bind(quantity)
-            .execute(self.db.pool())
-            .await?;
-        }
 
         let movement_id = uuid::Uuid::new_v4();
         let movement = sqlx::query_as::<_, StockMovement>(
@@ -259,9 +536,10 @@ impl InventoryService {
         .bind(location_id)
         .bind(quantity)
         .bind(cost_per_unit)
-        .fetch_one(self.db.pool())
+        .fetch_one(&mut *tx)
         .await?;
 
+        tx.commit().await?;
         Ok(movement)
     }
 
@@ -312,12 +590,53 @@ impl InventoryService {
         let mut released_count = 0;
 
         for reservation in expired {
-            if self.release_reservation(reservation.id).await? {
+            // Sweep-guarded release (#130): a claim committed since the
+            // unlocked list is skipped, never restocked-and-released.
+            if self.release_expired_reservation(reservation.id).await? {
                 released_count += 1;
             }
         }
 
         Ok(released_count)
+    }
+
+    /// Sweep-only release: end a reservation ONLY when it is still
+    /// active/expired under the row lock (#130). The expiry sweep lists
+    /// expired-active rows unlocked, then releases one by one — a payment
+    /// committing the claim in that list-then-lock gap used to hit the
+    /// Committed arm of `release_reservation_on`, which restocks and
+    /// flips the claim to released: a paid claim cancelled by the sweep,
+    /// its units handed back to available while the order expects them.
+    /// A committed claim is no longer expirable — fulfilment or refund
+    /// owns it — so the sweep skips it. The refund walk's committed
+    /// release is untouched (a fully-refunded order must restock).
+    pub async fn release_expired_reservation(&self, reservation_id: uuid::Uuid) -> Result<bool> {
+        let mut tx = self.db.pool().begin().await?;
+        let reservation = sqlx::query_as::<_, StockReservation>(
+            "SELECT * FROM stock_reservations WHERE id = $1 FOR UPDATE",
+        )
+        .bind(reservation_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let changed = match reservation {
+            Some(r)
+                if matches!(
+                    r.status,
+                    ReservationStatus::Active | ReservationStatus::Expired
+                ) =>
+            {
+                sqlx::query(
+                    "UPDATE stock_reservations SET status = 'released', updated_at = NOW() WHERE id = $1",
+                )
+                .bind(reservation_id)
+                .execute(&mut *tx)
+                .await?;
+                true
+            }
+            _ => false,
+        };
+        tx.commit().await?;
+        Ok(changed)
     }
 
     /// Get available stock for a product (optionally a specific variant) across all locations.
@@ -338,6 +657,31 @@ impl InventoryService {
         Ok(i32::try_from(available).unwrap_or(i32::MAX))
     }
 
+    /// Sellable units per (product, variant) for a batch of products, from
+    /// `inventory_levels` — the same source the cart gate uses. The key's
+    /// variant is NULL for the product's own (simple-product) level rows.
+    /// One query for a whole page; missing entries mean no level rows (0).
+    pub async fn available_stock_many(
+        &self,
+        product_ids: &[Uuid],
+    ) -> Result<HashMap<(Uuid, Option<Uuid>), i32>> {
+        if product_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let rows: Vec<(Uuid, Option<Uuid>, i64)> = sqlx::query_as(
+            "SELECT product_id, variant_id, COALESCE(SUM(available_quantity), 0) \
+             FROM inventory_levels WHERE product_id = ANY($1) \
+             GROUP BY product_id, variant_id",
+        )
+        .bind(product_ids)
+        .fetch_all(self.db.pool())
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(p, v, n)| ((p, v), i32::try_from(n).unwrap_or(i32::MAX)))
+            .collect())
+    }
+
     /// Helper: Get location name
     async fn get_location_name(&self, location_id: uuid::Uuid) -> Result<String> {
         let location = sqlx::query_as::<_, InventoryLocation>(
@@ -356,20 +700,6 @@ impl InventoryService {
     fn calculate_reorder_quantity(&self, current_stock: i32, threshold: i32) -> i32 {
         let ideal_stock = threshold * 5; // Reorder to 5x threshold
         (ideal_stock - current_stock).max(0)
-    }
-
-    /// Helper: Get reservation by ID
-    async fn get_reservation(
-        &self,
-        reservation_id: uuid::Uuid,
-    ) -> Result<Option<StockReservation>> {
-        let reservation =
-            sqlx::query_as::<_, StockReservation>("SELECT * FROM stock_reservations WHERE id = $1")
-                .bind(reservation_id)
-                .fetch_optional(self.db.pool())
-                .await?;
-
-        Ok(reservation)
     }
 }
 

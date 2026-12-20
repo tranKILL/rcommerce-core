@@ -1,3 +1,21 @@
+// Copyright (C) 2026 PDG Global Limited (Hong Kong)
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// This file is part of rCommerce.
+//
+// rCommerce is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published
+// by the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// rCommerce is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with rCommerce.  If not, see <https://www.gnu.org/licenses/>.
+
 use clap::{Parser, Subcommand};
 use colored::Colorize;
 use dialoguer::{Confirm, Input, Password, Select};
@@ -85,15 +103,74 @@ pub struct Cli {
     log_level: Option<String>,
 }
 
+/// Apply the `--host`/`--port` overrides to the loaded config: a flag that
+/// was given wins, a flag that was not given leaves the config value alone.
+fn apply_server_overrides(
+    mut config: rcommerce_core::Config,
+    host: Option<String>,
+    port: Option<u16>,
+) -> rcommerce_core::Config {
+    if let Some(host) = host {
+        config.server.host = host;
+    }
+    if let Some(port) = port {
+        config.server.port = port;
+    }
+    config
+}
+
+#[cfg(test)]
+mod override_tests {
+    use super::apply_server_overrides;
+
+    #[test]
+    fn no_flags_keep_the_config() {
+        let mut config = rcommerce_core::Config::default();
+        config.server.host = "127.0.0.1".to_string();
+        config.server.port = 9000;
+        let merged = apply_server_overrides(config, None, None);
+        assert_eq!(merged.server.host, "127.0.0.1");
+        assert_eq!(merged.server.port, 9000);
+    }
+
+    #[test]
+    fn given_flags_override_the_config() {
+        let mut config = rcommerce_core::Config::default();
+        config.server.host = "127.0.0.1".to_string();
+        config.server.port = 9000;
+        let merged = apply_server_overrides(config, Some("0.0.0.0".to_string()), Some(8080));
+        assert_eq!(merged.server.host, "0.0.0.0");
+        assert_eq!(merged.server.port, 8080);
+    }
+
+    #[test]
+    fn only_the_given_flag_overrides() {
+        let mut config = rcommerce_core::Config::default();
+        config.server.host = "127.0.0.1".to_string();
+        config.server.port = 9000;
+        let merged = apply_server_overrides(config, None, Some(8080));
+        assert_eq!(merged.server.host, "127.0.0.1");
+        assert_eq!(merged.server.port, 8080);
+    }
+}
+
 #[derive(Subcommand)]
 pub enum Commands {
     /// Start the API server
     Server {
-        #[arg(short = 'H', long, help = "Bind address", default_value = "0.0.0.0")]
-        host: String,
+        #[arg(
+            short = 'H',
+            long,
+            help = "Bind address (overrides the config's server.host when given)"
+        )]
+        host: Option<String>,
 
-        #[arg(short = 'P', long, help = "Port number", default_value = "8080")]
-        port: u16,
+        #[arg(
+            short = 'P',
+            long,
+            help = "Port number (overrides the config's server.port when given)"
+        )]
+        port: Option<u16>,
 
         #[arg(long, help = "Skip automatic database migration on startup")]
         skip_migrate: bool,
@@ -127,6 +204,12 @@ pub enum Commands {
     ApiKey {
         #[command(subcommand)]
         command: ApiKeyCommands,
+    },
+
+    /// Admin account management (role, two-factor sign-in)
+    Admin {
+        #[command(subcommand)]
+        command: AdminCommands,
     },
 
     /// Import data from platforms or files
@@ -197,6 +280,12 @@ pub enum ProductCommands {
     /// List products
     List,
 
+    /// One-off: sanitise saved product descriptions with the allowlist
+    SanitiseHtml {
+        #[arg(long, help = "Report what would change without writing")]
+        dry_run: bool,
+    },
+
     /// Create a product
     Create,
 
@@ -216,6 +305,68 @@ pub enum ProductCommands {
     Delete {
         #[arg(help = "Product ID")]
         id: String,
+    },
+
+    /// Add an option (e.g. "Size") to a product
+    AddOption {
+        #[arg(help = "Product ID")]
+        id: String,
+
+        #[arg(long, help = "Option name, e.g. Size")]
+        name: String,
+
+        #[arg(long, default_value_t = 0, help = "Display position (lower first)")]
+        position: i32,
+    },
+
+    /// Add a variant with its option values in one transaction
+    AddVariant {
+        #[arg(help = "Product ID")]
+        id: String,
+
+        #[arg(long, help = "Variant title, e.g. Small / Red")]
+        title: String,
+
+        #[arg(long, help = "Variant price (exact decimal, e.g. 19.99)")]
+        price: String,
+
+        #[arg(long, default_value = "USD", help = "Currency code")]
+        currency: String,
+
+        #[arg(long, help = "SKU (optional)")]
+        sku: Option<String>,
+
+        #[arg(long, default_value_t = 0, help = "Inventory quantity")]
+        inventory: i32,
+
+        #[arg(
+            long = "option",
+            value_name = "NAME=VALUE",
+            help = "Option value pair, repeatable, e.g. --option Size=M --option Color=Red"
+        )]
+        options: Vec<String>,
+
+        #[arg(
+            long,
+            allow_hyphen_values = true,
+            help = "Units per pack (1-1000); omit to inherit the product's pack size"
+        )]
+        pack_size: Option<i32>,
+    },
+
+    /// List a product's variants with their option values
+    Variants {
+        #[arg(help = "Product ID")]
+        id: String,
+    },
+
+    /// Set a product's pack size (units per pack; quantity counts packs)
+    SetPackSize {
+        #[arg(help = "Product ID")]
+        id: String,
+
+        #[arg(help = "Units per pack (1-1000)", allow_hyphen_values = true)]
+        pack_size: i32,
     },
 }
 
@@ -469,6 +620,30 @@ pub enum ApiKeyCommands {
     },
 }
 
+#[derive(Subcommand, Debug)]
+pub enum AdminCommands {
+    /// Give an account the admin role (ends its sessions)
+    Promote {
+        #[arg(help = "E-mail of the account")]
+        email: String,
+    },
+
+    /// Take the admin role away; the account becomes a customer (ends its
+    /// sessions)
+    Demote {
+        #[arg(help = "E-mail of the account")]
+        email: String,
+    },
+
+    /// Remove an admin's two-factor sign-in (authenticator and recovery
+    /// codes) and end all their admin sessions, e.g. after a lost phone
+    #[command(name = "reset-2fa")]
+    Reset2fa {
+        #[arg(help = "E-mail of the account")]
+        email: String,
+    },
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -502,10 +677,10 @@ async fn main() -> Result<()> {
             port,
             skip_migrate,
         } => {
-            // Override config with CLI arguments
-            let mut config = config;
-            config.server.host = host;
-            config.server.port = port;
+            // CLI flags override the config only when explicitly given;
+            // otherwise the config's server.host/server.port stand (a config
+            // that says 127.0.0.1 must not silently listen on 0.0.0.0)
+            let config = apply_server_overrides(config, host, port);
 
             // Auto-migrate database unless skipped
             if !skip_migrate {
@@ -686,6 +861,21 @@ async fn main() -> Result<()> {
                         std::process::exit(1);
                     }
                 },
+                ProductCommands::SanitiseHtml { dry_run } => {
+                    match sanitise_product_descriptions(&pool, dry_run).await {
+                        Ok((scanned, changed)) => {
+                            let mode = if dry_run { "dry run" } else { "applied" };
+                            println!(
+                                "{}",
+                                format!("\n✅ Sanitise product HTML ({}): {} products scanned, {} changed", mode, scanned, changed).green().bold()
+                            );
+                        }
+                        Err(e) => {
+                            eprintln!("{}", format!("❌ Failed to sanitise: {}", e).red());
+                            std::process::exit(1);
+                        }
+                    }
+                }
                 ProductCommands::Update { id } => {
                     println!(
                         "{}",
@@ -711,6 +901,131 @@ async fn main() -> Result<()> {
                         Ok(false) => println!("{}", format!("Product '{}' not found", id).yellow()),
                         Err(e) => {
                             eprintln!("{}", format!("❌ Failed to delete product: {}", e).red());
+                            std::process::exit(1);
+                        }
+                    }
+                }
+                ProductCommands::AddOption { id, name, position } => {
+                    match add_product_option(&pool, &id, &name, position).await {
+                        Ok(option) => {
+                            println!("{}", "✅ Option created".green().bold());
+                            println!("  ID:       {}", option.id);
+                            println!("  Name:     {}", option.name);
+                            println!("  Position: {}", option.position);
+                        }
+                        Err(e) => {
+                            eprintln!("{}", format!("❌ Failed to create option: {}", e).red());
+                            std::process::exit(1);
+                        }
+                    }
+                }
+                ProductCommands::AddVariant {
+                    id,
+                    title,
+                    price,
+                    currency,
+                    sku,
+                    inventory,
+                    options,
+                    pack_size,
+                } => {
+                    match add_product_variant(
+                        &pool,
+                        VariantCliArgs {
+                            id: &id,
+                            title: &title,
+                            price: &price,
+                            currency: &currency,
+                            sku: sku.as_deref(),
+                            inventory,
+                            option_args: &options,
+                            pack_size,
+                        },
+                    )
+                    .await
+                    {
+                        Ok((variant, pairs)) => {
+                            println!("{}", "✅ Variant created".green().bold());
+                            println!("  ID:      {}", variant.id);
+                            println!("  Title:   {}", variant.title);
+                            println!("  Price:   {} {}", variant.price, variant.currency);
+                            println!(
+                                "  Pack:    {}",
+                                variant
+                                    .pack_size
+                                    .map(|p| format!("{} units per pack", p))
+                                    .unwrap_or_else(|| "inherits product".to_string())
+                            );
+                            println!(
+                                "  Options: {}",
+                                pairs
+                                    .iter()
+                                    .map(|(n, v)| format!("{}={}", n, v))
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            );
+                        }
+                        Err(e) => {
+                            eprintln!("{}", format!("❌ Failed to create variant: {}", e).red());
+                            std::process::exit(1);
+                        }
+                    }
+                }
+                ProductCommands::Variants { id } => match list_product_variants(&pool, &id).await {
+                    Ok(variants) => {
+                        if variants.is_empty() {
+                            println!("{}", "No variants for this product".yellow());
+                        } else {
+                            println!("{}", "Variants".bold().underline());
+                            for (v, pairs) in &variants {
+                                let opts = if pairs.is_empty() {
+                                    "(no option values)".to_string()
+                                } else {
+                                    pairs
+                                        .iter()
+                                        .map(|(n, val)| format!("{}={}", n, val))
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                };
+                                println!(
+                                    "  {}  {}  {} {}  stock:{}  pack:{}  {}",
+                                    v.id,
+                                    v.title,
+                                    v.price,
+                                    v.currency,
+                                    v.inventory_quantity,
+                                    v.pack_size
+                                        .map(|p| p.to_string())
+                                        .unwrap_or_else(|| "inherit".to_string()),
+                                    opts
+                                );
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("{}", format!("❌ Failed to list variants: {}", e).red());
+                        std::process::exit(1);
+                    }
+                },
+                ProductCommands::SetPackSize { id, pack_size } => {
+                    let product_id = match parse_product_id(&id) {
+                        Ok(pid) => pid,
+                        Err(e) => {
+                            eprintln!("{}", format!("❌ {}", e).red());
+                            std::process::exit(1);
+                        }
+                    };
+                    match product_repository(&pool)
+                        .set_product_pack_size(product_id, pack_size)
+                        .await
+                    {
+                        Ok(product) => {
+                            println!("{}", "✅ Pack size updated".green().bold());
+                            println!("  Product:  {}", product.title);
+                            println!("  Pack size: {} units per pack", product.pack_size);
+                        }
+                        Err(e) => {
+                            eprintln!("{}", format!("❌ Failed to set pack size: {}", e).red());
                             std::process::exit(1);
                         }
                     }
@@ -830,6 +1145,78 @@ async fn main() -> Result<()> {
                         std::process::exit(1);
                     }
                 },
+            }
+        }
+
+        Commands::Admin { command } => {
+            use rcommerce_core::services::admin_operator::{self, RoleChange, TwoFactorReset};
+
+            if let Err(e) = security::check_not_root() {
+                eprintln!("{}", e);
+                std::process::exit(1);
+            }
+            let pool = create_pool(&config).await?;
+            let fail = |what: &str, e: rcommerce_core::Error| -> ! {
+                eprintln!("{}", format!("❌ Failed to {what}: {e}").red());
+                std::process::exit(1);
+            };
+            let no_account = |email: &str| -> ! {
+                eprintln!("{}", format!("❌ No account with e-mail '{email}'").red());
+                std::process::exit(1);
+            };
+            let report_role = |email: &str, change: RoleChange| match change {
+                RoleChange::NoSuchAccount => no_account(email),
+                RoleChange::Unchanged { role, .. } => println!(
+                    "{}",
+                    format!("Nothing to do: '{email}' has the role '{role}'").yellow()
+                ),
+                RoleChange::Changed { from, to, .. } => {
+                    println!(
+                        "{}",
+                        format!("✅ '{email}': role {from} → {to}").green().bold()
+                    );
+                    println!("   All of the account's sessions were ended.");
+                }
+            };
+            match command {
+                AdminCommands::Promote { email } => {
+                    match admin_operator::promote(&pool, &email).await {
+                        Ok(change) => report_role(&email, change),
+                        Err(e) => fail("promote", e),
+                    }
+                }
+                AdminCommands::Demote { email } => {
+                    match admin_operator::demote(&pool, &email).await {
+                        Ok(change) => report_role(&email, change),
+                        Err(e) => fail("demote", e),
+                    }
+                }
+                AdminCommands::Reset2fa { email } => {
+                    match admin_operator::reset_two_factor(&pool, &email).await {
+                        Ok(TwoFactorReset::NoSuchAccount) => no_account(&email),
+                        Ok(TwoFactorReset::Reset {
+                            had_two_factor,
+                            sessions_ended,
+                            ..
+                        }) => {
+                            if had_two_factor {
+                                println!(
+                                    "{}",
+                                    format!("✅ Two-factor sign-in removed for '{email}'")
+                                        .green()
+                                        .bold()
+                                );
+                            } else {
+                                println!(
+                                    "{}",
+                                    format!("'{email}' had no two-factor sign-in").yellow()
+                                );
+                            }
+                            println!("   Admin sessions ended: {sessions_ended}");
+                        }
+                        Err(e) => fail("reset two-factor sign-in", e),
+                    }
+                }
             }
         }
 
@@ -2221,6 +2608,131 @@ async fn delete_product(pool: &sqlx::PgPool, id: &str) -> Result<bool> {
     Ok(result.rows_affected() > 0)
 }
 
+/// Parse a CLI product ID argument into a UUID.
+fn parse_product_id(id: &str) -> Result<Uuid> {
+    Uuid::parse_str(id)
+        .map_err(|e| rcommerce_core::Error::validation(format!("Invalid product ID: {}", e)))
+}
+
+/// The shared product repository: CLI variant/option creation goes through the
+/// same validated, transactional functions a later admin-API route would use.
+fn product_repository(pool: &sqlx::PgPool) -> rcommerce_core::repository::ProductRepository {
+    rcommerce_core::repository::ProductRepository::new(rcommerce_core::Database::new(pool.clone()))
+}
+
+/// Add an option to a product (shared repository validation).
+async fn add_product_option(
+    pool: &sqlx::PgPool,
+    id: &str,
+    name: &str,
+    position: i32,
+) -> Result<rcommerce_core::models::ProductOption> {
+    let product_id = parse_product_id(id)?;
+    product_repository(pool)
+        .create_option(product_id, name, position)
+        .await
+}
+
+/// Raw `product add-variant` flag values.
+struct VariantCliArgs<'a> {
+    id: &'a str,
+    title: &'a str,
+    price: &'a str,
+    currency: &'a str,
+    sku: Option<&'a str>,
+    inventory: i32,
+    option_args: &'a [String],
+    pack_size: Option<i32>,
+}
+
+/// Add a variant together with its option values in ONE transaction.
+/// `option_args` are NAME=VALUE pairs; the options must already exist on the
+/// product (create them with `product add-option`). Returns the variant and
+/// the persisted (option name, value) pairs for display.
+async fn add_product_variant(
+    pool: &sqlx::PgPool,
+    args: VariantCliArgs<'_>,
+) -> Result<(
+    rcommerce_core::models::ProductVariant,
+    Vec<(String, String)>,
+)> {
+    use rcommerce_core::models::{CreateVariantRequest, InventoryPolicy};
+
+    let product_id = parse_product_id(args.id)?;
+    let price: rust_decimal::Decimal = args.price.parse().map_err(|_| {
+        rcommerce_core::Error::validation(format!("Invalid price: '{}'", args.price))
+    })?;
+    let currency: Currency = args
+        .currency
+        .parse()
+        .map_err(rcommerce_core::Error::validation)?;
+
+    let mut pairs = Vec::new();
+    for arg in args.option_args {
+        let (name, value) = arg.split_once('=').ok_or_else(|| {
+            rcommerce_core::Error::validation(format!("--option expects NAME=VALUE, got '{}'", arg))
+        })?;
+        pairs.push((name.trim().to_string(), value.trim().to_string()));
+    }
+
+    let request = CreateVariantRequest {
+        product_id,
+        title: args.title.to_string(),
+        sku: args.sku.map(|s| s.to_string()),
+        gtin: None,
+        price,
+        compare_at_price: None,
+        cost_price: None,
+        currency,
+        inventory_quantity: args.inventory,
+        inventory_policy: InventoryPolicy::Deny,
+        weight: None,
+        weight_unit: None,
+        requires_shipping: true,
+        is_active: true,
+        pack_size: args.pack_size,
+    };
+    let (variant, _values) = product_repository(pool)
+        .create_variant_with_options(request, &pairs)
+        .await?;
+    Ok((variant, pairs))
+}
+
+/// List a product's variants, each with its (option name, value) pairs.
+async fn list_product_variants(
+    pool: &sqlx::PgPool,
+    id: &str,
+) -> Result<
+    Vec<(
+        rcommerce_core::models::ProductVariant,
+        Vec<(String, String)>,
+    )>,
+> {
+    let product_id = parse_product_id(id)?;
+    if get_product(pool, id).await?.is_none() {
+        return Err(rcommerce_core::Error::not_found(format!(
+            "Product '{}' not found",
+            id
+        )));
+    }
+    let repo = product_repository(pool);
+    let variants = repo.find_variants(product_id).await?;
+    let options = repo.find_options(product_id).await?;
+    let mut out = Vec::new();
+    for v in variants {
+        let mut pairs = Vec::new();
+        for (option, values) in &options {
+            for val in values {
+                if val.variant_id == v.id {
+                    pairs.push((option.name.clone(), val.value.clone()));
+                }
+            }
+        }
+        out.push((v, pairs));
+    }
+    Ok(out)
+}
+
 // Order CLI functions
 
 #[derive(Debug, sqlx::FromRow)]
@@ -2292,6 +2804,38 @@ fn slugify(input: &str) -> String {
 }
 
 /// Interactive product creation using dialoguer
+/// One-off backfill: re-sanitise every saved product description with the
+/// allowlist, so rows written before the repository-level sanitising were
+/// added get cleaned too. Returns (scanned, changed).
+async fn sanitise_product_descriptions(pool: &sqlx::PgPool, dry_run: bool) -> Result<(i64, i64)> {
+    let rows: Vec<(uuid::Uuid, Option<String>, Option<String>)> =
+        sqlx::query_as("SELECT id, description, seo_description FROM products")
+            .fetch_all(pool)
+            .await
+            .map_err(|e| rcommerce_core::Error::internal(format!("list products: {}", e)))?;
+
+    let mut changed: i64 = 0;
+    for (id, description, seo_description) in &rows {
+        let clean_desc = rcommerce_core::html_sanitize::sanitize_opt_html(description);
+        let clean_seo = rcommerce_core::html_sanitize::sanitize_opt_html(seo_description);
+        if clean_desc != *description || clean_seo != *seo_description {
+            changed += 1;
+            if !dry_run {
+                sqlx::query(
+                    "UPDATE products SET description = $1, seo_description = $2, updated_at = NOW() WHERE id = $3",
+                )
+                .bind(clean_desc)
+                .bind(clean_seo)
+                .bind(id)
+                .execute(pool)
+                .await
+                .map_err(|e| rcommerce_core::Error::internal(format!("update {}: {}", id, e)))?;
+            }
+        }
+    }
+    Ok((rows.len() as i64, changed))
+}
+
 async fn interactive_create_product(pool: &sqlx::PgPool) -> Result<ProductRecord> {
     use colored::Colorize;
     use rust_decimal::Decimal;
@@ -2419,11 +2963,12 @@ async fn interactive_create_product(pool: &sqlx::PgPool) -> Result<ProductRecord
         .allow_empty(true)
         .interact()
         .map_err(|e| rcommerce_core::Error::validation(format!("Input error: {}", e)))?;
-    let description = if desc_input.trim().is_empty() {
-        None
-    } else {
-        Some(desc_input)
-    };
+    let description =
+        rcommerce_core::html_sanitize::sanitize_opt_html(&if desc_input.trim().is_empty() {
+            None
+        } else {
+            Some(desc_input)
+        });
 
     // Active status
     let is_active = Confirm::new()

@@ -1,3 +1,21 @@
+// Copyright (C) 2026 PDG Global Limited (Hong Kong)
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// This file is part of rCommerce.
+//
+// rCommerce is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published
+// by the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// rCommerce is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with rCommerce.  If not, see <https://www.gnu.org/licenses/>.
+
 //! Middleware modules for the R Commerce API
 
 use axum::{
@@ -165,14 +183,52 @@ pub(crate) async fn session_live(
     }
 }
 
+/// Browser admin session fallback for requests WITHOUT an Authorization
+/// header: when the admin session cookie is present, validate it (CSRF header,
+/// live session, role still admin — see `crate::admin_session`) and expose the
+/// admin as the same `JwtAuth` a bearer token would give. `None`: no cookie,
+/// so the caller answers as it always did.
+async fn admin_session_fallback(
+    state: &AppState,
+    request: &mut Request<Body>,
+) -> Option<Result<(), Response>> {
+    if request
+        .headers()
+        .contains_key(axum::http::header::AUTHORIZATION)
+        || !crate::admin_session::has_session_cookie(request.headers())
+    {
+        return None;
+    }
+    let auth = match crate::admin_session::authenticate(state, request.method(), request.headers())
+        .await
+    {
+        Ok(auth) => auth,
+        Err(response) => return Some(Err(response)),
+    };
+    let staff_mfa = state.auth_service.config().security.mfa.staff;
+    request.extensions_mut().insert(auth.jwt_auth(staff_mfa));
+    request.extensions_mut().insert(auth);
+    Some(Ok(()))
+}
+
 /// Authentication middleware - validates JWT tokens
-/// Adds JwtAuth to request extensions for downstream handlers
+/// Adds JwtAuth to request extensions for downstream handlers.
+///
+/// Without an Authorization header, a browser admin session cookie is
+/// accepted instead (see `admin_session_fallback`).
 pub async fn auth_middleware(
     State(state): State<AppState>,
     mut request: Request<Body>,
     next: Next,
 ) -> Result<Response, StatusCode> {
     tracing::debug!("Auth middleware checking request");
+
+    if let Some(result) = admin_session_fallback(&state, &mut request).await {
+        return Ok(match result {
+            Ok(()) => next.run(request).await,
+            Err(response) => response,
+        });
+    }
 
     // Get Authorization header
     let auth_header = request
@@ -420,17 +476,38 @@ pub async fn rate_limit_middleware(
     }
 }
 
+/// With `[security.mfa] staff = "required"`, admin routes need a second
+/// factor, whether the caller signed in with a bearer token or a cookie
+fn second_factor_missing(state: &AppState, mfa: bool) -> bool {
+    state.auth_service.config().security.mfa.staff
+        == rcommerce_core::config::StaffMfaPolicy::Required
+        && !mfa
+}
+
 /// Admin API middleware
 ///
 /// Global admins (the `admin` permission) reach every admin route. Other
 /// accounts need a staff role granting the route (see [`staff_access`]); their
 /// token's own permissions do not count, so a customer's global `read` never
 /// opens an admin route.
+///
+/// Without an Authorization header, a browser admin session cookie is
+/// accepted instead (see `admin_session_fallback`); it only validates for
+/// accounts whose current role grants admin.
 pub async fn admin_middleware(
     State(state): State<AppState>,
     mut request: Request<Body>,
     next: Next,
 ) -> Result<Response, StatusCode> {
+    if let Some(result) = admin_session_fallback(&state, &mut request).await {
+        let mfa = request.extensions().get::<JwtAuth>().is_some_and(|a| a.mfa);
+        return Ok(match result {
+            Ok(()) if second_factor_missing(&state, mfa) => StatusCode::FORBIDDEN.into_response(),
+            Ok(()) => next.run(request).await,
+            Err(response) => response,
+        });
+    }
+
     // Get Authorization header
     let auth_header = request
         .headers()
@@ -458,12 +535,11 @@ pub async fn admin_middleware(
         return Err(StatusCode::UNAUTHORIZED);
     }
 
-    // With `[security.mfa] staff = "required"`, admin routes need a second factor
-    let policy = state.auth_service.config().security.mfa.staff;
-    if policy == rcommerce_core::config::StaffMfaPolicy::Required && !claims.has_mfa() {
+    if second_factor_missing(&state, claims.has_mfa()) {
         return Err(StatusCode::FORBIDDEN);
     }
 
+    let policy = state.auth_service.config().security.mfa.staff;
     let mut auth = JwtAuth::from_claims(claims, policy);
     if !auth.is_admin() {
         // Owned copies: the request itself is not held across the await

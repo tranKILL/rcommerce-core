@@ -1,3 +1,21 @@
+// Copyright (C) 2026 PDG Global Limited (Hong Kong)
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// This file is part of rCommerce.
+//
+// rCommerce is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published
+// by the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// rCommerce is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with rCommerce.  If not, see <https://www.gnu.org/licenses/>.
+
 use std::{collections::HashSet, sync::Arc};
 
 use rcommerce_core::{
@@ -26,12 +44,14 @@ async fn setup() -> Option<(PgPool, Arc<CartService>)> {
     {
         Ok(pool) => pool,
         Err(error) => {
-            eprintln!("Skipping cart concurrency tests: cannot connect to {url}: {error}");
+            rcommerce_core::skip_db_test(format!(
+                "cart concurrency tests: cannot connect to {url}: {error}"
+            ));
             return None;
         }
     };
     if let Err(error) = rcommerce_core::ensure_test_migrations(&pool).await {
-        eprintln!("Skipping cart concurrency tests: migration failed: {error}");
+        rcommerce_core::skip_db_test(format!("cart concurrency tests: migration failed: {error}"));
         return None;
     }
 
@@ -53,6 +73,7 @@ fn product_details(price: Decimal) -> ProductDetails {
         image_url: None,
         requires_shipping: true,
         is_gift_card: false,
+        pack_size: 1,
     }
 }
 
@@ -201,7 +222,12 @@ async fn concurrent_adds_preserve_quantities_ids_and_header_totals() {
         )
         .await
         .expect_err("stock cap must include the existing cart quantity");
-    assert!(error.to_string().contains("Only 6 units"));
+    let msg = error.to_string();
+    assert!(msg.contains("Not enough stock for"));
+    assert!(
+        !msg.contains("6 units"),
+        "no on-hand count in customer errors: {msg}"
+    );
     assert_eq!(
         service.get_cart_with_items(cart_id).await.unwrap().items[0].quantity,
         6

@@ -1,3 +1,21 @@
+// Copyright (C) 2026 PDG Global Limited (Hong Kong)
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// This file is part of rCommerce.
+//
+// rCommerce is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published
+// by the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// rCommerce is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with rCommerce.  If not, see <https://www.gnu.org/licenses/>.
+
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -90,6 +108,21 @@ pub struct Config {
 
     #[serde(default)]
     pub subscriptions: SubscriptionsConfig,
+
+    /// Refusal of customer e-mail addresses on disposable / temporary-inbox
+    /// domains (registration, guest checkout, newsletter, contact form).
+    #[serde(default)]
+    pub disposable_email: DisposableEmailConfig,
+
+    /// Cloudflare Turnstile bot check on the public sign-up and contact
+    /// forms. Off by default; when on, both fail closed.
+    #[serde(default)]
+    pub turnstile: TurnstileConfig,
+
+    /// Browser admin app: lifetimes of the cookie sessions opened by
+    /// `POST /api/v1/admin/session`.
+    #[serde(default)]
+    pub admin: AdminConfig,
 
     /// Store base currency (ISO code, e.g. "USD", "AUD") used when creating
     /// carts and anywhere a money amount needs a default currency.
@@ -270,6 +303,290 @@ impl Default for LinkCheckConfig {
     }
 }
 
+/// Disposable e-mail domain policy. The built-in list (see
+/// `crate::disposable_email`) applies unless `enabled = false`; operators can
+/// add domains and exempt domains. A domain also covers its subdomains, and
+/// an allowlisted domain wins over every block entry.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DisposableEmailConfig {
+    /// Refuse new addresses on disposable domains (default: true)
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+
+    /// Extra domains to refuse on top of the built-in list
+    #[serde(default)]
+    pub blocked_domains: Vec<String>,
+
+    /// Domains always accepted, even when the built-in list or
+    /// `blocked_domains` names them (or a parent domain)
+    #[serde(default)]
+    pub allowed_domains: Vec<String>,
+}
+
+impl Default for DisposableEmailConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            blocked_domains: Vec::new(),
+            allowed_domains: Vec::new(),
+        }
+    }
+}
+
+/// Cloudflare Turnstile bot check for the public sign-up and contact forms.
+///
+/// Off by default. When `enabled`, `POST /auth/register` and `POST /contact`
+/// fail closed: an unset secret, a missing or empty token, a Cloudflare
+/// refusal, or any siteverify error/timeout (5 s) refuses the request and
+/// nothing is stored or sent. Generic by design — no store names or hosts are
+/// built in; one widget can cover several storefront domains, listed in
+/// `allowed_hostnames`. The secret lives only in server config and is never
+/// logged (its `Debug` is redacted).
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TurnstileConfig {
+    /// Run the bot check on sign-up and contact (default: false).
+    #[serde(default)]
+    pub enabled: bool,
+
+    /// Cloudflare Turnstile secret key (server-side only). Required when
+    /// enabled; an empty secret fails closed.
+    #[serde(default)]
+    pub secret: String,
+
+    /// Hostnames a token may be minted for (the storefront domains sharing
+    /// the widget). When non-empty, a siteverify success for any other
+    /// hostname is refused; empty skips the hostname pin. Case-insensitive.
+    #[serde(default)]
+    pub allowed_hostnames: Vec<String>,
+}
+
+impl std::fmt::Debug for TurnstileConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TurnstileConfig")
+            .field("enabled", &self.enabled)
+            .field(
+                "secret",
+                &if self.secret.is_empty() {
+                    ""
+                } else {
+                    "[redacted]"
+                },
+            )
+            .field("allowed_hostnames", &self.allowed_hostnames)
+            .finish()
+    }
+}
+
+/// `[admin]`: the browser admin app's cookie sessions.
+///
+/// A session ends after `idle` minutes without an authenticated request, and
+/// at `absolute` hours after sign-in whatever the activity. Sessions signed in
+/// with a second factor get the longer pair (30 min / 8 h by default), the
+/// others the shorter pair (15 min / 4 h).
+///
+/// Two-factor sign-in (TOTP authenticator apps, see
+/// `services::admin_two_factor`) needs `totp_key`: a base64 32-byte key that
+/// seals the authenticator secrets at rest (AES-256-GCM). The environment
+/// variable `RCOMMERCE_ADMIN_TOTP_KEY` is used when the file does not set it.
+/// Without a key, enrolment is refused (`two_factor_unavailable`); accounts
+/// that already enrolled cannot finish signing in, so do not remove or change
+/// the key while enrolments exist (an operator can `rcommerce admin
+/// reset-2fa`). The key is never logged (`Debug` is redacted).
+/// `require_2fa = true` confines every admin without a second factor to
+/// enrolling one, and needs the key (startup fails otherwise).
+///
+/// There is deliberately no switch to drop the cookie's `Secure` attribute
+/// for plain-http development: the `__Host-` cookie needs it, and current
+/// browsers accept Secure cookies from `http://localhost` already.
+///
+/// `origin` is the one origin the admin app is served from (for example
+/// `https://admin.example.com`). Cookie-authenticated requests are checked
+/// against it (see `rcommerce_api::admin_session`). Unset, cookie sessions
+/// are off: sign-in is refused and the cookie is not honoured. It is never
+/// derived from the request's `Host` header.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AdminConfig {
+    /// The admin app's origin, `scheme://host[:port]` (http or https, no
+    /// path). None: cookie admin sessions are disabled.
+    #[serde(default)]
+    pub origin: Option<String>,
+    /// Idle limit of a session signed in without a second factor (minutes)
+    #[serde(default = "default_admin_idle_minutes")]
+    pub session_idle_minutes: u32,
+    /// Absolute limit of a session signed in without a second factor (hours)
+    #[serde(default = "default_admin_absolute_hours")]
+    pub session_absolute_hours: u32,
+    /// Idle limit of a session signed in with a second factor (minutes)
+    #[serde(default = "default_admin_idle_minutes_second_factor")]
+    pub session_idle_minutes_second_factor: u32,
+    /// Absolute limit of a session signed in with a second factor (hours)
+    #[serde(default = "default_admin_absolute_hours_second_factor")]
+    pub session_absolute_hours_second_factor: u32,
+    /// Base64 32-byte key sealing TOTP secrets at rest. None (and no
+    /// `RCOMMERCE_ADMIN_TOTP_KEY`): two-factor enrolment is unavailable.
+    #[serde(default)]
+    pub totp_key: Option<String>,
+    /// Require every admin to sign in with a second factor; those without one
+    /// may only enrol. Needs `totp_key`.
+    #[serde(default)]
+    pub require_2fa: bool,
+}
+
+/// Environment variable consulted when `admin.totp_key` is not set
+pub const ADMIN_TOTP_KEY_ENV: &str = "RCOMMERCE_ADMIN_TOTP_KEY";
+
+impl std::fmt::Debug for AdminConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AdminConfig")
+            .field("origin", &self.origin)
+            .field("session_idle_minutes", &self.session_idle_minutes)
+            .field("session_absolute_hours", &self.session_absolute_hours)
+            .field(
+                "session_idle_minutes_second_factor",
+                &self.session_idle_minutes_second_factor,
+            )
+            .field(
+                "session_absolute_hours_second_factor",
+                &self.session_absolute_hours_second_factor,
+            )
+            .field("totp_key", &self.totp_key.as_ref().map(|_| "[redacted]"))
+            .field("require_2fa", &self.require_2fa)
+            .finish()
+    }
+}
+
+fn default_admin_idle_minutes() -> u32 {
+    15
+}
+fn default_admin_absolute_hours() -> u32 {
+    4
+}
+fn default_admin_idle_minutes_second_factor() -> u32 {
+    30
+}
+fn default_admin_absolute_hours_second_factor() -> u32 {
+    8
+}
+
+impl Default for AdminConfig {
+    fn default() -> Self {
+        Self {
+            origin: None,
+            session_idle_minutes: default_admin_idle_minutes(),
+            session_absolute_hours: default_admin_absolute_hours(),
+            session_idle_minutes_second_factor: default_admin_idle_minutes_second_factor(),
+            session_absolute_hours_second_factor: default_admin_absolute_hours_second_factor(),
+            totp_key: None,
+            require_2fa: false,
+        }
+    }
+}
+
+/// Normalise a web origin for comparison: `scheme://host[:port]` with the
+/// scheme and host lowercased (IDNA hosts in their ASCII form) and the
+/// scheme's default port left out, i.e. the form browsers send in `Origin`.
+///
+/// Refuses anything that is not exactly an origin: schemes other than http
+/// and https, a missing host, user info, a path other than a lone `/`, a
+/// query or a fragment. `null` (an opaque origin) is refused too.
+pub fn normalize_origin(value: &str) -> Result<String, String> {
+    let trimmed = value.trim();
+    let url = url::Url::parse(trimmed).map_err(|e| format!("{trimmed:?} is not an origin: {e}"))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(format!("{trimmed:?} is not an http or https origin"));
+    }
+    if url.host_str().is_none_or(str::is_empty) {
+        return Err(format!("{trimmed:?} has no host"));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(format!("{trimmed:?} must not carry user info"));
+    }
+    if url.path() != "/" || url.query().is_some() || url.fragment().is_some() {
+        return Err(format!(
+            "{trimmed:?} must be scheme://host[:port] with no path, query or fragment"
+        ));
+    }
+    Ok(url.origin().ascii_serialization())
+}
+
+impl AdminConfig {
+    /// `origin` normalised for comparison, if set and valid. `validate` (run
+    /// at startup) rejects an invalid one, so None means "disabled".
+    pub fn normalized_origin(&self) -> Option<String> {
+        self.origin
+            .as_deref()
+            .and_then(|origin| normalize_origin(origin).ok())
+    }
+
+    /// The configured TOTP key material: `totp_key`, else
+    /// `RCOMMERCE_ADMIN_TOTP_KEY` (blank counts as unset)
+    fn totp_key_material(&self) -> Option<String> {
+        self.totp_key
+            .clone()
+            .filter(|key| !key.trim().is_empty())
+            .or_else(|| {
+                std::env::var(ADMIN_TOTP_KEY_ENV)
+                    .ok()
+                    .filter(|key| !key.trim().is_empty())
+            })
+    }
+
+    /// The key sealing TOTP secrets, if configured. An invalid key is an
+    /// error (the message never contains the key).
+    pub fn totp_key(&self) -> Result<Option<crate::services::admin_two_factor::TotpKey>, String> {
+        self.totp_key_material()
+            .map(|material| {
+                crate::services::admin_two_factor::TotpKey::from_base64(&material)
+                    .map_err(|e| format!("admin.totp_key ({ADMIN_TOTP_KEY_ENV}) {e}"))
+            })
+            .transpose()
+    }
+
+    /// `origin`, if set, is a valid origin; every limit is positive and no
+    /// idle limit outlasts its absolute one; `totp_key`, if set, is a base64
+    /// 32-byte key, and set whenever `require_2fa` is on.
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(origin) = &self.origin {
+            normalize_origin(origin).map_err(|e| format!("admin.origin: {e}"))?;
+        }
+        let key = self.totp_key()?;
+        if self.require_2fa && key.is_none() {
+            return Err(format!(
+                "admin.require_2fa = true needs admin.totp_key (or {ADMIN_TOTP_KEY_ENV}): \
+                 a base64-encoded 32-byte key"
+            ));
+        }
+        let pairs = [
+            (
+                "session_idle_minutes",
+                self.session_idle_minutes,
+                "session_absolute_hours",
+                self.session_absolute_hours,
+            ),
+            (
+                "session_idle_minutes_second_factor",
+                self.session_idle_minutes_second_factor,
+                "session_absolute_hours_second_factor",
+                self.session_absolute_hours_second_factor,
+            ),
+        ];
+        for (idle_name, idle, absolute_name, absolute) in pairs {
+            if idle == 0 || absolute == 0 {
+                return Err(format!(
+                    "admin.{idle_name} and admin.{absolute_name} must be greater than 0"
+                ));
+            }
+            if u64::from(idle) > u64::from(absolute) * 60 {
+                return Err(format!(
+                    "admin.{idle_name} ({idle} min) must not exceed admin.{absolute_name} \
+                     ({absolute} h)"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Order lifecycle settings
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct OrdersConfig {
@@ -421,6 +738,46 @@ impl Config {
                     "security.unsubscribe_key: at least 32 bytes, and not the JWT secret"
                         .to_string(),
                 ));
+            }
+        }
+
+        // A configured expiry_hours overrides the 30-minute access-token
+        // default. Long lifetimes widen the window in which an access token
+        // issued before logout or a password change stays usable (access
+        // tokens are stateless and cannot be revoked individually).
+        if let Some(hours) = self.security.jwt.expiry_hours {
+            if hours > 1 {
+                tracing::warn!(
+                    expiry_hours = hours,
+                    "security.jwt.expiry_hours overrides the 30-minute access-token default; \
+                     prefer expiry_minutes — logout and password change cannot revoke \
+                     already-issued access tokens"
+                );
+            }
+        }
+
+        // Turnstile: enabled with no secret would start fine and then refuse
+        // every sign-up and contact while telling the user to "complete the bot
+        // check" — a misconfiguration, so refuse to start instead.
+        if self.turnstile.enabled && self.turnstile.secret.trim().is_empty() {
+            return Err(Error::Config(
+                "turnstile.enabled is true but turnstile.secret is empty. Set the \
+                 Cloudflare Turnstile secret, or set turnstile.enabled = false."
+                    .to_string(),
+            ));
+        }
+        self.admin.validate().map_err(Error::Config)?;
+
+        // Cloudflare's hostname carries no port, so an allowed_hostnames entry
+        // with a ':' can never match; warn so the operator notices.
+        for host in &self.turnstile.allowed_hostnames {
+            if host.contains(':') {
+                tracing::warn!(
+                    hostname = %host,
+                    "turnstile.allowed_hostnames entry contains ':' — Cloudflare's \
+                     hostname has no port, so this entry never matches; use the bare \
+                     hostname"
+                );
             }
         }
 
@@ -933,8 +1290,16 @@ pub struct JwtConfig {
     #[serde(default = "default_jwt_secret")]
     pub secret: String,
 
-    #[serde(default = "default_jwt_expiry")]
-    pub expiry_hours: u64,
+    /// Access-token lifetime in minutes (default 30). Short enough that a
+    /// stolen access token dies quickly after logout or a password change;
+    /// clients refresh quietly in the background.
+    #[serde(default = "default_jwt_expiry_minutes")]
+    pub expiry_minutes: u64,
+
+    /// Legacy explicit override in whole hours. When set it wins over
+    /// `expiry_minutes`, so existing configs keep their configured lifetime.
+    #[serde(default)]
+    pub expiry_hours: Option<u64>,
 
     #[serde(default = "default_jwt_refresh_expiry")]
     pub refresh_expiry_hours: u64,
@@ -946,11 +1311,22 @@ pub struct JwtConfig {
     pub audience: String,
 }
 
+impl JwtConfig {
+    /// Effective access-token lifetime in minutes
+    pub fn access_lifetime_minutes(&self) -> u64 {
+        match self.expiry_hours {
+            Some(hours) => hours.saturating_mul(60),
+            None => self.expiry_minutes,
+        }
+    }
+}
+
 impl Default for JwtConfig {
     fn default() -> Self {
         Self {
             secret: default_jwt_secret(),
-            expiry_hours: default_jwt_expiry(),
+            expiry_minutes: default_jwt_expiry_minutes(),
+            expiry_hours: None,
             refresh_expiry_hours: default_jwt_refresh_expiry(),
             audience: default_jwt_audience(),
         }
@@ -967,8 +1343,8 @@ fn default_jwt_secret() -> String {
     String::new()
 }
 
-fn default_jwt_expiry() -> u64 {
-    24 // hours
+fn default_jwt_expiry_minutes() -> u64 {
+    30
 }
 
 fn default_jwt_refresh_expiry() -> u64 {
@@ -2345,6 +2721,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn jwt_access_lifetime_defaults_to_30_minutes_and_hours_override_wins() {
+        let jwt = JwtConfig::default();
+        assert_eq!(jwt.access_lifetime_minutes(), 30);
+
+        // Legacy configs that set whole hours keep their configured lifetime.
+        let toml_str = r#"
+secret = "x"
+expiry_hours = 24
+"#;
+        let jwt: JwtConfig = toml::from_str(toml_str).expect("jwt config parses");
+        assert_eq!(jwt.access_lifetime_minutes(), 24 * 60);
+
+        let toml_str = r#"
+secret = "x"
+expiry_minutes = 15
+"#;
+        let jwt: JwtConfig = toml::from_str(toml_str).expect("jwt config parses");
+        assert_eq!(jwt.access_lifetime_minutes(), 15);
+    }
+
+    #[test]
     fn cors_section_without_methods_or_headers_keeps_the_defaults() {
         let toml_str = r#"
 [server.cors]
@@ -2403,6 +2800,161 @@ allowed_countries = []
             watch.rules.allowed_countries.is_empty(),
             "any country unless the store lists some"
         );
+    }
+
+    #[test]
+    fn admin_session_limits_default_and_validate() {
+        let config: Config = toml::from_str("[server]\nport = 8080\n").expect("config parses");
+        assert_eq!(config.admin, AdminConfig::default());
+        assert_eq!(config.admin.session_idle_minutes, 15);
+        assert_eq!(config.admin.session_absolute_hours, 4);
+        assert_eq!(config.admin.session_idle_minutes_second_factor, 30);
+        assert_eq!(config.admin.session_absolute_hours_second_factor, 8);
+        assert!(config.admin.validate().is_ok());
+
+        let config: Config =
+            toml::from_str("[admin]\nsession_idle_minutes = 5\n").expect("config parses");
+        assert_eq!(config.admin.session_idle_minutes, 5);
+        assert_eq!(config.admin.session_absolute_hours, 4);
+
+        let zero = AdminConfig {
+            session_idle_minutes: 0,
+            ..AdminConfig::default()
+        };
+        assert!(zero.validate().is_err());
+        let idle_past_absolute = AdminConfig {
+            session_idle_minutes_second_factor: 9 * 60,
+            ..AdminConfig::default()
+        };
+        assert!(idle_past_absolute.validate().is_err());
+    }
+
+    #[test]
+    fn admin_totp_key_is_optional_validated_and_never_printed() {
+        // Tests run without RCOMMERCE_ADMIN_TOTP_KEY in the environment.
+        if std::env::var(ADMIN_TOTP_KEY_ENV).is_ok() {
+            return;
+        }
+        let config: Config = toml::from_str("[server]\nport = 8080\n").expect("config parses");
+        assert_eq!(config.admin.totp_key, None);
+        assert!(!config.admin.require_2fa);
+        assert!(config.admin.totp_key().unwrap().is_none());
+
+        // require_2fa without a key: refused at startup
+        let config: Config = toml::from_str("[admin]\nrequire_2fa = true\n").expect("parses");
+        let err = config.admin.validate().unwrap_err();
+        assert!(err.contains("totp_key"), "{err}");
+        assert!(config.validate().is_err() || config.security.jwt.secret.is_empty());
+
+        // A valid key (32 bytes of 0x2a), never shown by Debug
+        let key = "KioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKio=";
+        let config: Config = toml::from_str(&format!(
+            "[admin]\nrequire_2fa = true\ntotp_key = \"{key}\"\n"
+        ))
+        .expect("parses");
+        assert!(config.admin.validate().is_ok());
+        assert!(config.admin.totp_key().unwrap().is_some());
+        let printed = format!("{:?} {:#?}", config.admin, config);
+        assert!(!printed.contains(key), "key leaked into Debug");
+        assert!(printed.contains("[redacted]"));
+
+        // Wrong length or not base64: refused, without echoing the value
+        for bad in ["c2hvcnQ=", "not base64 at all!"] {
+            let admin = AdminConfig {
+                totp_key: Some(bad.to_string()),
+                ..AdminConfig::default()
+            };
+            let err = admin.validate().unwrap_err();
+            assert!(!err.contains(bad), "{err}");
+        }
+    }
+
+    #[test]
+    fn admin_origin_is_unset_by_default_and_must_be_an_exact_origin() {
+        let config: Config = toml::from_str("[server]\nport = 8080\n").expect("config parses");
+        assert_eq!(config.admin.origin, None);
+        assert_eq!(config.admin.normalized_origin(), None);
+
+        let config: Config =
+            toml::from_str("[admin]\norigin = \"https://admin.example.com\"\n").expect("parses");
+        assert!(config.admin.validate().is_ok());
+        assert_eq!(
+            config.admin.normalized_origin().as_deref(),
+            Some("https://admin.example.com")
+        );
+
+        // Normalised the way browsers serialise Origin
+        for (input, expected) in [
+            ("https://admin.example.com", "https://admin.example.com"),
+            ("HTTPS://Admin.Example.COM", "https://admin.example.com"),
+            ("https://admin.example.com:443", "https://admin.example.com"),
+            ("http://admin.example.com:80", "http://admin.example.com"),
+            (
+                "https://admin.example.com:8443",
+                "https://admin.example.com:8443",
+            ),
+            ("http://localhost:5173", "http://localhost:5173"),
+            ("http://127.0.0.1:8080", "http://127.0.0.1:8080"),
+            ("https://admin.example.com/", "https://admin.example.com"),
+        ] {
+            assert_eq!(normalize_origin(input).as_deref(), Ok(expected), "{input}");
+            let admin = AdminConfig {
+                origin: Some(input.to_string()),
+                ..AdminConfig::default()
+            };
+            assert!(admin.validate().is_ok(), "{input}");
+        }
+
+        for bad in [
+            "",
+            "null",
+            "admin.example.com",
+            "//admin.example.com",
+            "ftp://admin.example.com",
+            "file:///etc/passwd",
+            "https://admin.example.com/admin",
+            "https://admin.example.com/admin/",
+            "https://admin.example.com?x=1",
+            "https://admin.example.com/?",
+            "https://admin.example.com#top",
+            "https://user:pw@admin.example.com",
+            "https://",
+        ] {
+            assert!(normalize_origin(bad).is_err(), "{bad:?}");
+            let admin = AdminConfig {
+                origin: Some(bad.to_string()),
+                ..AdminConfig::default()
+            };
+            let err = admin.validate().unwrap_err();
+            assert!(err.starts_with("admin.origin"), "{bad:?}: {err}");
+            assert_eq!(admin.normalized_origin(), None);
+        }
+    }
+
+    #[test]
+    fn disposable_email_is_on_by_default_and_reads_its_lists() {
+        let config: Config = toml::from_str("[server]\nport = 8080\n").expect("config parses");
+        assert!(config.disposable_email.enabled);
+        assert!(config.disposable_email.blocked_domains.is_empty());
+        assert!(config.disposable_email.allowed_domains.is_empty());
+        assert_eq!(config.disposable_email, DisposableEmailConfig::default());
+
+        let toml_str = r#"
+[disposable_email]
+enabled = false
+blocked_domains = ["spam.example"]
+allowed_domains = ["partner.example"]
+"#;
+        let config: Config = toml::from_str(toml_str).expect("config parses");
+        assert!(!config.disposable_email.enabled);
+        assert_eq!(config.disposable_email.blocked_domains, ["spam.example"]);
+        assert_eq!(config.disposable_email.allowed_domains, ["partner.example"]);
+
+        // Only the lists set: the switch keeps its default (on).
+        let config: Config =
+            toml::from_str("[disposable_email]\nallowed_domains = [\"a.example\"]\n")
+                .expect("config parses");
+        assert!(config.disposable_email.enabled);
     }
 
     #[test]
@@ -2537,6 +3089,34 @@ free_shipping = true
         assert!(config.validate().is_err());
 
         config.server.port = 8080;
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn test_turnstile_validation() {
+        let mut config = Config::default();
+        config.security.jwt.secret =
+            "this_is_a_test_secret_that_is_at_least_32_bytes_long".to_string();
+
+        // Off by default: no secret needed.
+        assert!(!config.turnstile.enabled);
+        assert!(config.validate().is_ok());
+
+        // Enabled with a blank (or whitespace-only) secret refuses to start,
+        // rather than refusing every sign-up/contact at runtime.
+        config.turnstile.enabled = true;
+        config.turnstile.secret = String::new();
+        assert!(config.validate().is_err());
+        config.turnstile.secret = "   ".to_string();
+        assert!(config.validate().is_err());
+
+        // Enabled with a secret starts.
+        config.turnstile.secret = "turnstile-secret".to_string();
+        assert!(config.validate().is_ok());
+
+        // Disabled again with no secret is fine.
+        config.turnstile.enabled = false;
+        config.turnstile.secret = String::new();
         assert!(config.validate().is_ok());
     }
 

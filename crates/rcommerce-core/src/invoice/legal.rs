@@ -34,7 +34,8 @@ pub(super) fn measure(font: &ParsedFont, size: f32, text: &str) -> f32 {
         .chars()
         .map(|c| {
             font.lookup_glyph_index(c as u32)
-                .and_then(|glyph| font.get_glyph_width(glyph))
+                .map(|glyph| font.get_horizontal_advance(glyph))
+                .filter(|advance| *advance > 0)
                 .map(f32::from)
                 .unwrap_or(units / 2.0)
         })

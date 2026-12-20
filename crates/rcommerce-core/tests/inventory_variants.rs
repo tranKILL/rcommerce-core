@@ -1,9 +1,28 @@
+// Copyright (C) 2026 PDG Global Limited (Hong Kong)
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// This file is part of rCommerce.
+//
+// rCommerce is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published
+// by the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// rCommerce is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with rCommerce.  If not, see <https://www.gnu.org/licenses/>.
+
 //! Integration tests for variant-aware inventory availability.
 //!
 //! These tests require a PostgreSQL database. Point `TEST_DATABASE_URL` at a
 //! scratch database (default: `postgres://postgres@localhost:5432/rcommerce_scratch`);
 //! if the database is unreachable the tests skip gracefully so `cargo test`
-//! passes on machines without Postgres.
+//! passes on machines without Postgres (in CI they fail instead, see
+//! `rcommerce_core::skip_db_test`).
 
 use chrono::Duration;
 use rcommerce_core::inventory::{InventoryConfig, InventoryService, StockReservation};
@@ -27,7 +46,9 @@ async fn setup() -> Option<(PgPool, InventoryService)> {
     {
         Ok(p) => p,
         Err(e) => {
-            eprintln!("Skipping inventory variant tests: cannot connect to {url}: {e}");
+            rcommerce_core::skip_db_test(format!(
+                "inventory variant tests: cannot connect to {url}: {e}"
+            ));
             return None;
         }
     };
@@ -36,7 +57,7 @@ async fn setup() -> Option<(PgPool, InventoryService)> {
     // see ensure_test_migrations; concurrent DDL deadlocks against the DML
     // of other parallel tests).
     if let Err(e) = rcommerce_core::ensure_test_migrations(&pool).await {
-        eprintln!("Skipping inventory variant tests: migration failed: {e}");
+        rcommerce_core::skip_db_test(format!("inventory variant tests: migration failed: {e}"));
         return None;
     }
 
@@ -142,9 +163,11 @@ async fn inventory_reserve_variant_does_not_use_other_variants_stock() {
         ))
         .await
         .expect_err("reserving more than variant A's stock must fail");
+    let msg = err.to_string();
+    assert!(msg.contains("Not enough stock"), "unexpected error: {msg}");
     assert!(
-        err.to_string().contains("Insufficient stock"),
-        "unexpected error: {err}"
+        !msg.contains("Available:"),
+        "no on-hand count in customer errors: {msg}"
     );
 
     // Reserving 10 of A (exactly its level) succeeds.
@@ -237,7 +260,10 @@ async fn inventory_commit_reservation_no_matching_row_does_not_fail() {
             .fetch_one(&pool)
             .await
             .unwrap();
-    assert_eq!(status, "committed", "reservation must still be committed");
+    assert_eq!(
+        status, "active",
+        "reservation must stay active so it cannot become a stuck committed claim"
+    );
 
     cleanup(&pool, product_id, location_id).await;
 }
@@ -311,7 +337,12 @@ async fn inventory_simple_product_reservation_uses_null_variant_rows() {
         ))
         .await
         .expect_err("requesting more than the simple product's level must fail");
-    assert!(err.to_string().contains("Insufficient stock"));
+    let msg = err.to_string();
+    assert!(msg.contains("Not enough stock"));
+    assert!(
+        !msg.contains("Available:"),
+        "no on-hand count in customer errors: {msg}"
+    );
 
     // receive_stock must accumulate onto the existing NULL-variant row
     // (update-then-insert), not create a duplicate row.

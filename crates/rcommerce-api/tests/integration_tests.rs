@@ -1,3 +1,21 @@
+// Copyright (C) 2026 PDG Global Limited (Hong Kong)
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// This file is part of rCommerce.
+//
+// rCommerce is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published
+// by the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// rCommerce is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with rCommerce.  If not, see <https://www.gnu.org/licenses/>.
+
 //! Integration Tests for R Commerce API
 //!
 //! These tests provide comprehensive end-to-end testing for the R Commerce platform:
@@ -21,7 +39,11 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-// Static lock to prevent concurrent migration runs (causes deadlocks)
+/// Every test starts on a freshly reset and migrated schema: many tests here
+/// assert on whole tables (the store's locations, staff lists sorted by a
+/// column), so rows left by earlier tests would break them. The suite runs
+/// one test at a time (`--test-threads=1`, as in CI); the lock keeps two
+/// resets from deadlocking if it is ever run in parallel.
 static MIGRATION_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 // Test reporter module
@@ -71,7 +93,6 @@ pub struct TestConfig {
     pub database_url: String,
     pub server_port: u16,
     pub jwt_secret: String,
-    pub cleanup_after: bool,
 }
 
 impl Default for TestConfig {
@@ -82,7 +103,6 @@ impl Default for TestConfig {
             }),
             server_port: 0, // Random available port
             jwt_secret: "test-secret-do-not-use-in-production-32-bytes".to_string(),
-            cleanup_after: true,
         }
     }
 }
@@ -322,11 +342,14 @@ impl TestApp {
             .with_state(app_state)
     }
 
-    /// Reset the schema and run the database migrations
+    /// Reset the schema and run the database migrations (before each test —
+    /// see MIGRATION_LOCK)
     async fn run_migrations(pool: &Pool<Postgres>) -> anyhow::Result<()> {
-        // Acquire lock to prevent concurrent migrations (causes deadlocks)
         let _guard = MIGRATION_LOCK.lock().await;
+        Self::reset_and_migrate(pool).await
+    }
 
+    async fn reset_and_migrate(pool: &Pool<Postgres>) -> anyhow::Result<()> {
         // Clean up existing objects first to ensure a fresh database state.
         // This is necessary because tests may share the same database.
         // Drop tables first: CASCADE removes their indexes automatically, and
@@ -682,30 +705,10 @@ impl TestApp {
         Ok(())
     }
 
-    /// Clean up test data
+    /// Clean up test data: nothing to do, the next test starts on a fresh
+    /// schema (see MIGRATION_LOCK), and deleting rows here would race any
+    /// test still running against the shared pool.
     pub async fn cleanup(&self) -> anyhow::Result<()> {
-        if self.config.cleanup_after {
-            // Clean up test data
-            sqlx::query("DELETE FROM order_items WHERE created_at > NOW() - INTERVAL '1 hour'")
-                .execute(&self.db_pool)
-                .await?;
-            sqlx::query("DELETE FROM orders WHERE created_at > NOW() - INTERVAL '1 hour'")
-                .execute(&self.db_pool)
-                .await?;
-            sqlx::query("DELETE FROM cart_items WHERE created_at > NOW() - INTERVAL '1 hour'")
-                .execute(&self.db_pool)
-                .await?;
-            sqlx::query("DELETE FROM carts WHERE created_at > NOW() - INTERVAL '1 hour'")
-                .execute(&self.db_pool)
-                .await?;
-            sqlx::query("DELETE FROM customers WHERE email LIKE 'test_%@example.com'")
-                .execute(&self.db_pool)
-                .await?;
-            sqlx::query("DELETE FROM products WHERE slug LIKE 'test-product-%'")
-                .execute(&self.db_pool)
-                .await?;
-        }
-        self.db_pool.close().await;
         Ok(())
     }
 }
@@ -1311,76 +1314,6 @@ async fn test_product_listing() {
     app.cleanup().await.ok();
 }
 
-/// Test 8: Order creation and retrieval
-#[tokio::test]
-#[ignore = "Requires PostgreSQL database with proper permissions"]
-async fn test_order_creation() {
-    let app = TestApp::new().await.expect("Failed to create test app");
-
-    // Create test customer
-    let (customer, password) = app
-        .create_test_customer()
-        .await
-        .expect("Failed to create customer");
-    let token = app
-        .login(&customer.email, &password)
-        .await
-        .expect("Failed to login");
-
-    // Create test product
-    let product_id = app
-        .create_test_product("Order Test Product", Decimal::new(3000, 2), 100)
-        .await
-        .unwrap();
-
-    // Create order
-    let response = app
-        .http_client
-        .post(format!("{}/api/v1/orders", app.base_url()))
-        .header("Authorization", format!("Bearer {}", token))
-        .json(&serde_json::json!({
-            "customer_id": customer.id,
-            "customer_email": customer.email,
-            "items": [
-                {
-                    "product_id": product_id,
-                    "quantity": 2
-                }
-            ],
-            "shipping_address": {
-                "first_name": "John",
-                "last_name": "Doe",
-                "address1": "123 Main St",
-                "city": "New York",
-                "state": "NY",
-                "country": "US",
-                "zip": "10001"
-            }
-        }))
-        .send()
-        .await
-        .expect("Failed to create order");
-
-    // Order creation may succeed or fail depending on implementation
-    if response.status().is_success() {
-        let order: serde_json::Value = response.json().await.expect("Failed to parse order");
-        let order_id = order["id"].as_str().expect("No order ID");
-
-        // Get order by ID
-        let response = app
-            .http_client
-            .get(format!("{}/api/v1/orders/{}", app.base_url(), order_id))
-            .send()
-            .await
-            .expect("Failed to get order");
-
-        assert!(response.status().is_success());
-    }
-
-    // Cleanup
-    app.cleanup().await.ok();
-}
-
 /// Test 9: Cart item updates
 #[tokio::test]
 #[ignore = "Requires PostgreSQL database with proper permissions"]
@@ -1525,6 +1458,10 @@ async fn test_admin_can_create_product() {
     app.cleanup().await.ok();
 }
 
+/// Route-level pin for the `cost_price` gate: anonymous visitors and
+/// customers must not receive `cost_price` from the product detail route;
+/// admins must. Ported from tranKILL's #34 (`test_product_cost_price_is_admin_only`),
+/// credit to them for the test; #58 changed the route, this pins the response.
 #[tokio::test]
 #[ignore = "Requires PostgreSQL database with proper permissions"]
 async fn test_product_cost_price_is_admin_only() {
@@ -2823,6 +2760,20 @@ async fn test_staff_roles_reach_other_accounts_orders_and_profiles() {
     assert_eq!(body["id"], order_id.to_string());
     let (status, body) = admin_api_call(&app, &token, Method::GET, &profile, None).await;
     assert_eq!(status, 200, "{body}");
+    // Staff reading another account's order and profile are audited, as admins are
+    for (entity, action) in [(order_id, "order.viewed"), (owner.id, "customer.viewed")] {
+        let seen: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM admin_audit_log \
+             WHERE entity_id = $1 AND action = $2 AND actor_customer_id = $3",
+        )
+        .bind(entity)
+        .bind(action)
+        .bind(staff.id)
+        .fetch_one(&app.db_pool)
+        .await
+        .unwrap();
+        assert_eq!(seen, 1, "{action} by staff");
+    }
     assert_eq!(
         admin_api_call(&app, &token, Method::GET, "/customers", None)
             .await
@@ -2870,6 +2821,36 @@ async fn call_api(
     (status, response.json().await.unwrap_or_default())
 }
 
+/// A paid order with one item, owned by `customer_id`, for download tests
+async fn insert_paid_order(
+    app: &TestApp,
+    customer_id: Uuid,
+    customer_email: &str,
+    product_id: Uuid,
+) -> (Uuid, Uuid) {
+    let (order_id, item_id) = (Uuid::new_v4(), Uuid::new_v4());
+    sqlx::query(
+        "INSERT INTO orders (id, order_number, customer_id, customer_email, status, payment_status, fulfillment_status, subtotal, total) VALUES ($1, $2, $3, $4, 'confirmed', 'paid', 'pending', 10, 10)",
+    )
+    .bind(order_id)
+    .bind(format!("TEST-DL-{order_id}"))
+    .bind(customer_id)
+    .bind(customer_email)
+    .execute(&app.db_pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO order_items (id, order_id, product_id, title, quantity, price, total) VALUES ($1, $2, $3, 'Test ebook', 1, 10, 10)",
+    )
+    .bind(item_id)
+    .bind(order_id)
+    .bind(product_id)
+    .execute(&app.db_pool)
+    .await
+    .unwrap();
+    (order_id, item_id)
+}
+
 /// Digital downloads and webhook management are served, each behind the
 /// right auth (none of these routes was mounted before)
 #[tokio::test]
@@ -2886,26 +2867,7 @@ async fn test_download_and_webhook_routes_are_served_with_their_auth() {
         .create_test_product("Download Test Ebook", Decimal::from(10), 10)
         .await
         .unwrap();
-    let (order_id, item_id) = (Uuid::new_v4(), Uuid::new_v4());
-    sqlx::query(
-        "INSERT INTO orders (id, order_number, customer_id, customer_email, status, payment_status, fulfillment_status, subtotal, total) VALUES ($1, $2, $3, $4, 'confirmed', 'paid', 'pending', 10, 10)",
-    )
-    .bind(order_id)
-    .bind(format!("TEST-DL-{order_id}"))
-    .bind(buyer.id)
-    .bind(&buyer.email)
-    .execute(&app.db_pool)
-    .await
-    .unwrap();
-    sqlx::query(
-        "INSERT INTO order_items (id, order_id, product_id, title, quantity, price, total) VALUES ($1, $2, $3, 'Test ebook', 1, 10, 10)",
-    )
-    .bind(item_id)
-    .bind(order_id)
-    .bind(product_id)
-    .execute(&app.db_pool)
-    .await
-    .unwrap();
+    let (order_id, item_id) = insert_paid_order(&app, buyer.id, &buyer.email, product_id).await;
 
     // Creating a download link is for admins
     let create = format!("/admin/orders/{order_id}/items/{item_id}/downloads");
@@ -2914,6 +2876,16 @@ async fn test_download_and_webhook_routes_are_served_with_their_auth() {
     let (status, body) = call_api(&app, Some(&admin), Method::POST, &create).await;
     assert_eq!(status, 201, "{body}");
     let token = body["download_token"].as_str().unwrap().to_string();
+
+    // The download records the order's customer (it was left NULL before)
+    let recorded: Option<Uuid> = sqlx::query_scalar(
+        "SELECT customer_id FROM order_item_downloads WHERE download_token = $1",
+    )
+    .bind(&token)
+    .fetch_one(&app.db_pool)
+    .await
+    .unwrap();
+    assert_eq!(recorded, Some(buyer.id));
 
     // The order's downloads: its customer and admins; anyone else sees no order
     let list = format!("/orders/{order_id}/downloads");
@@ -2949,7 +2921,809 @@ async fn test_download_and_webhook_routes_are_served_with_their_auth() {
     );
     let (status, _) = call_api(&app, Some(&buyer_token), Method::GET, "/admin/webhooks").await;
     assert_eq!(status, 403);
+    assert_eq!(
+        call_api(&app, None, Method::GET, "/admin/webhooks").await.0,
+        401
+    );
 
+    // The old unauthenticated paths are gone
+    assert_eq!(
+        call_api(&app, Some(&admin), Method::GET, "/webhooks")
+            .await
+            .0,
+        404
+    );
+    let (status, _) = call_api(
+        &app,
+        Some(&admin),
+        Method::POST,
+        &format!("/orders/{order_id}/items/{item_id}/downloads"),
+    )
+    .await;
+    assert_eq!(status, 404);
+
+    sqlx::query("DELETE FROM order_item_downloads WHERE order_item_id = $1")
+        .bind(item_id)
+        .execute(&app.db_pool)
+        .await
+        .ok();
+    app.cleanup().await.ok();
+}
+
+/// Downloads need a paid, unrefunded order: the owner's list and the token
+/// itself both answer 404 while the order is unpaid or refunded, and work
+/// once it is paid. Admins still see the order.
+#[tokio::test]
+#[ignore = "Requires PostgreSQL database with proper permissions"]
+async fn test_downloads_require_a_paid_unrefunded_order() {
+    use reqwest::Method;
+    let app = TestApp::new().await.expect("Failed to create test app");
+    let admin = app.admin_token().await.expect("Failed to create admin");
+    let (buyer, password) = app.create_test_customer().await.unwrap();
+    let buyer_token = app.login(&buyer.email, &password).await.unwrap();
+    let product_id = app
+        .create_test_product("Download Paid Ebook", Decimal::from(10), 10)
+        .await
+        .unwrap();
+
+    // A real file so a successful download can stream bytes
+    let file_name = format!("ben-dl-paid-{}.bin", Uuid::new_v4());
+    std::fs::create_dir_all("./test_uploads").unwrap();
+    std::fs::write(format!("./test_uploads/{file_name}"), b"paid ebook bytes").unwrap();
+    sqlx::query("UPDATE products SET file_url = $1 WHERE id = $2")
+        .bind(&file_name)
+        .bind(product_id)
+        .execute(&app.db_pool)
+        .await
+        .unwrap();
+
+    let (order_id, item_id) = insert_paid_order(&app, buyer.id, &buyer.email, product_id).await;
+    let create = format!("/admin/orders/{order_id}/items/{item_id}/downloads");
+    let (status, body) = call_api(&app, Some(&admin), Method::POST, &create).await;
+    assert_eq!(status, 201, "{body}");
+    let token = body["download_token"].as_str().unwrap().to_string();
+    let list = format!("/orders/{order_id}/downloads");
+    let file = format!("/downloads/{token}");
+
+    // Unpaid: the owner sees no order and the token downloads nothing
+    sqlx::query("UPDATE orders SET payment_status = 'pending', status = 'pending' WHERE id = $1")
+        .bind(order_id)
+        .execute(&app.db_pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        call_api(&app, Some(&buyer_token), Method::GET, &list)
+            .await
+            .0,
+        404
+    );
+    assert_eq!(call_api(&app, None, Method::GET, &file).await.0, 404);
+    assert_eq!(
+        call_api(&app, Some(&admin), Method::GET, &list).await.0,
+        200
+    );
+
+    // Refunded: same refusal
+    sqlx::query("UPDATE orders SET payment_status = 'refunded', status = 'refunded' WHERE id = $1")
+        .bind(order_id)
+        .execute(&app.db_pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        call_api(&app, Some(&buyer_token), Method::GET, &list)
+            .await
+            .0,
+        404
+    );
+    assert_eq!(call_api(&app, None, Method::GET, &file).await.0, 404);
+
+    // Paid again: the owner lists and the token serves the file
+    sqlx::query("UPDATE orders SET payment_status = 'paid', status = 'confirmed' WHERE id = $1")
+        .bind(order_id)
+        .execute(&app.db_pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        call_api(&app, Some(&buyer_token), Method::GET, &list)
+            .await
+            .0,
+        200
+    );
+    let response = app
+        .http_client
+        .get(format!("{}/api/v1{file}", app.base_url()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 200);
+    assert_eq!(
+        response.bytes().await.unwrap().as_ref(),
+        b"paid ebook bytes"
+    );
+
+    std::fs::remove_file(format!("./test_uploads/{file_name}")).ok();
+    sqlx::query("DELETE FROM order_item_downloads WHERE order_item_id = $1")
+        .bind(item_id)
+        .execute(&app.db_pool)
+        .await
+        .ok();
+    app.cleanup().await.ok();
+}
+
+/// A status-only refund blocks downloads too: the admin status route
+/// writes `status` alone, leaving `payment_status = 'paid'`, so the
+/// `status <> 'refunded'` clause in the atomic UPDATE and the list gate is
+/// what refuses the download. (The other refund fixture flips both columns
+/// together and cannot catch that clause being dropped.)
+#[tokio::test]
+#[ignore = "Requires PostgreSQL database with proper permissions"]
+async fn test_status_only_refund_blocks_downloads() {
+    let app = TestApp::new().await.expect("Failed to create test app");
+    let admin = app.admin_token().await.expect("Failed to create admin");
+    let (buyer, password) = app.create_test_customer().await.unwrap();
+    let buyer_token = app.login(&buyer.email, &password).await.unwrap();
+    let product_id = app
+        .create_test_product("Download Status Ebook", Decimal::from(10), 10)
+        .await
+        .unwrap();
+
+    let file_name = format!("ben-dl-status-{}.bin", Uuid::new_v4());
+    std::fs::create_dir_all("./test_uploads").unwrap();
+    std::fs::write(format!("./test_uploads/{file_name}"), b"status ebook bytes").unwrap();
+    sqlx::query(
+        "UPDATE products SET product_type = 'digital', file_url = $1, file_size = 18 WHERE id = $2",
+    )
+    .bind(&file_name)
+    .bind(product_id)
+    .execute(&app.db_pool)
+    .await
+    .unwrap();
+
+    let (order_id, item_id) = insert_paid_order(&app, buyer.id, &buyer.email, product_id).await;
+    let (status, body) = call_api(
+        &app,
+        Some(&admin),
+        reqwest::Method::POST,
+        &format!("/admin/orders/{order_id}/items/{item_id}/downloads"),
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+    let token = body["download_token"].as_str().unwrap().to_string();
+
+    // While paid and unrefunded the download works
+    let (status, _) = call_api(
+        &app,
+        Some(&buyer_token),
+        reqwest::Method::GET,
+        &format!("/orders/{order_id}/downloads"),
+    )
+    .await;
+    assert_eq!(status, 200);
+
+    // The admin status route no longer sets 'refunded' (it would only flip
+    // the label; refunds go through POST /orders/{id}/refund) ...
+    sqlx::query("UPDATE orders SET status = 'completed' WHERE id = $1")
+        .bind(order_id)
+        .execute(&app.db_pool)
+        .await
+        .unwrap();
+    let response = app
+        .http_client
+        .put(format!(
+            "{}/api/v1/orders/{order_id}/status",
+            app.base_url()
+        ))
+        .bearer_auth(&admin)
+        .json(&serde_json::json!({ "status": "refunded" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        response.status().as_u16(),
+        400,
+        "status change to refunded is refused"
+    );
+
+    // ... but status-only refunds still exist (orders refunded that way
+    // before, imports, other writers): the download gates must refuse them.
+    sqlx::query("UPDATE orders SET status = 'refunded' WHERE id = $1")
+        .bind(order_id)
+        .execute(&app.db_pool)
+        .await
+        .unwrap();
+    // Status alone: payment_status is still 'paid'
+    let row = sqlx::query("SELECT status::text AS status, payment_status::text AS payment_status FROM orders WHERE id = $1")
+        .bind(order_id)
+        .fetch_one(&app.db_pool)
+        .await
+        .unwrap();
+    use sqlx::Row;
+    assert_eq!(row.get::<String, _>("status"), "refunded");
+    assert_eq!(row.get::<String, _>("payment_status"), "paid");
+
+    // Both gates refuse: the list and the atomic download UPDATE
+    let (status, _) = call_api(
+        &app,
+        Some(&buyer_token),
+        reqwest::Method::GET,
+        &format!("/orders/{order_id}/downloads"),
+    )
+    .await;
+    assert_eq!(status, 404, "status-only refund must hide the list");
+    let response = app
+        .http_client
+        .get(format!("{}/api/v1/downloads/{token}", app.base_url()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        response.status().as_u16(),
+        404,
+        "status-only refund must refuse the download"
+    );
+
+    std::fs::remove_file(format!("./test_uploads/{file_name}")).ok();
+    sqlx::query("DELETE FROM order_item_downloads WHERE order_item_id = $1")
+        .bind(item_id)
+        .execute(&app.db_pool)
+        .await
+        .ok();
+    app.cleanup().await.ok();
+}
+
+/// The download limit is atomic: N+5 parallel requests at limit N produce
+/// exactly N served files and N+5-N refusals, never more (the old
+/// read-then-write let every parallel request through).
+#[tokio::test]
+#[ignore = "Requires PostgreSQL database with proper permissions"]
+async fn test_download_limit_is_atomic_under_parallel_requests() {
+    let app = TestApp::new().await.expect("Failed to create test app");
+    let admin = app.admin_token().await.expect("Failed to create admin");
+    let (buyer, _password) = app.create_test_customer().await.unwrap();
+    let product_id = app
+        .create_test_product("Download Race Ebook", Decimal::from(10), 10)
+        .await
+        .unwrap();
+
+    let contents = vec![7u8; 1024];
+    let file_name = format!("ben-dl-race-{}.bin", Uuid::new_v4());
+    std::fs::create_dir_all("./test_uploads").unwrap();
+    std::fs::write(format!("./test_uploads/{file_name}"), &contents).unwrap();
+    sqlx::query(
+        "UPDATE products SET product_type = 'digital', file_url = $1, file_size = $2, download_limit = 3 WHERE id = $3",
+    )
+    .bind(&file_name)
+    .bind(contents.len() as i64)
+    .bind(product_id)
+    .execute(&app.db_pool)
+    .await
+    .unwrap();
+
+    let (order_id, item_id) = insert_paid_order(&app, buyer.id, &buyer.email, product_id).await;
+    let (status, body) = call_api(
+        &app,
+        Some(&admin),
+        reqwest::Method::POST,
+        &format!("/admin/orders/{order_id}/items/{item_id}/downloads"),
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+    let token = body["download_token"].as_str().unwrap().to_string();
+    let url = format!("{}/api/v1/downloads/{token}", app.base_url());
+
+    // 8 truly parallel requests at limit 3
+    let get = || {
+        let client = app.http_client.clone();
+        let url = url.clone();
+        async move {
+            let response = client.get(&url).send().await.unwrap();
+            let status = response.status().as_u16();
+            (status, response.bytes().await.unwrap().to_vec())
+        }
+    };
+    let (a, b, c, d, e, f, g, h) =
+        tokio::join!(get(), get(), get(), get(), get(), get(), get(), get());
+    let results = [a, b, c, d, e, f, g, h];
+    let served: Vec<&(u16, Vec<u8>)> = results.iter().filter(|(s, _)| *s == 200).collect();
+    let refused: Vec<&(u16, Vec<u8>)> = results.iter().filter(|(s, _)| *s == 400).collect();
+    assert_eq!(
+        served.len(),
+        3,
+        "exactly the limit may succeed: {results:?}"
+    );
+    assert_eq!(refused.len(), 5, "the rest are refused: {results:?}");
+    for (_, body) in &served {
+        assert_eq!(body, &contents, "a served download is the whole file");
+    }
+    for (_, body) in &refused {
+        assert_eq!(
+            String::from_utf8_lossy(body),
+            "Download limit reached",
+            "refusals say why"
+        );
+    }
+
+    // The count stopped at the limit; a later request is refused too
+    let (status, body) = call_api(
+        &app,
+        None,
+        reqwest::Method::GET,
+        &format!("/downloads/{token}/info"),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(body["download_count"], 3);
+    assert_eq!(body["downloads_remaining"], 0);
+    let response = app.http_client.get(&url).send().await.unwrap();
+    assert_eq!(response.status().as_u16(), 400);
+
+    std::fs::remove_file(format!("./test_uploads/{file_name}")).ok();
+    sqlx::query("DELETE FROM order_item_downloads WHERE order_item_id = $1")
+        .bind(item_id)
+        .execute(&app.db_pool)
+        .await
+        .ok();
+    app.cleanup().await.ok();
+}
+
+/// No limit means every parallel request succeeds; an expired link is
+/// refused with its reason and shows as expired in its info.
+#[tokio::test]
+#[ignore = "Requires PostgreSQL database with proper permissions"]
+async fn test_download_without_limit_and_with_expiry() {
+    let app = TestApp::new().await.expect("Failed to create test app");
+    let admin = app.admin_token().await.expect("Failed to create admin");
+    let (buyer, _password) = app.create_test_customer().await.unwrap();
+    let product_id = app
+        .create_test_product("Download Unlimited Ebook", Decimal::from(10), 10)
+        .await
+        .unwrap();
+
+    let file_name = format!("ben-dl-free-{}.bin", Uuid::new_v4());
+    std::fs::create_dir_all("./test_uploads").unwrap();
+    std::fs::write(format!("./test_uploads/{file_name}"), b"unlimited bytes").unwrap();
+    sqlx::query("UPDATE products SET file_url = $1 WHERE id = $2")
+        .bind(&file_name)
+        .bind(product_id)
+        .execute(&app.db_pool)
+        .await
+        .unwrap();
+
+    let (order_id, item_id) = insert_paid_order(&app, buyer.id, &buyer.email, product_id).await;
+    let (status, body) = call_api(
+        &app,
+        Some(&admin),
+        reqwest::Method::POST,
+        &format!("/admin/orders/{order_id}/items/{item_id}/downloads"),
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+    assert!(body["download_limit"].is_null(), "no limit on the product");
+    let token = body["download_token"].as_str().unwrap().to_string();
+    let url = format!("{}/api/v1/downloads/{token}", app.base_url());
+
+    // 6 parallel requests, no limit: all served
+    let get = || {
+        let client = app.http_client.clone();
+        let url = url.clone();
+        async move { client.get(&url).send().await.unwrap().status().as_u16() }
+    };
+    let statuses = tokio::join!(get(), get(), get(), get(), get(), get());
+    let statuses = [
+        statuses.0, statuses.1, statuses.2, statuses.3, statuses.4, statuses.5,
+    ];
+    assert_eq!(statuses, [200; 6], "{statuses:?}");
+    let (_, body) = call_api(
+        &app,
+        None,
+        reqwest::Method::GET,
+        &format!("/downloads/{token}/info"),
+    )
+    .await;
+    assert_eq!(body["download_count"], 6);
+    assert!(body["downloads_remaining"].is_null());
+
+    // Expire the link: refused with its reason, info says expired
+    sqlx::query(
+        "UPDATE order_item_downloads SET expires_at = NOW() - INTERVAL '1 hour' WHERE download_token = $1",
+    )
+    .bind(&token)
+    .execute(&app.db_pool)
+    .await
+    .unwrap();
+    let response = app.http_client.get(&url).send().await.unwrap();
+    assert_eq!(response.status().as_u16(), 400);
+    assert_eq!(response.text().await.unwrap(), "Download link has expired");
+    let (_, body) = call_api(
+        &app,
+        None,
+        reqwest::Method::GET,
+        &format!("/downloads/{token}/info"),
+    )
+    .await;
+    assert_eq!(body["is_expired"], true);
+
+    std::fs::remove_file(format!("./test_uploads/{file_name}")).ok();
+    sqlx::query("DELETE FROM order_item_downloads WHERE order_item_id = $1")
+        .bind(item_id)
+        .execute(&app.db_pool)
+        .await
+        .ok();
+    app.cleanup().await.ok();
+}
+
+/// The streamed file is confined to the upload directory: `file_url` is
+/// admin-supplied text, so parent traversal, an absolute path, and a
+/// symlink resolving outside are all refused (400) and never serve the
+/// outside file's bytes.
+#[tokio::test]
+#[ignore = "Requires PostgreSQL database with proper permissions"]
+async fn test_download_file_path_is_confined_to_the_upload_directory() {
+    let app = TestApp::new().await.expect("Failed to create test app");
+    let admin = app.admin_token().await.expect("Failed to create admin");
+    let (buyer, _password) = app.create_test_customer().await.unwrap();
+    let product_id = app
+        .create_test_product("Download Path Ebook", Decimal::from(10), 10)
+        .await
+        .unwrap();
+
+    // A secret outside the upload directory, plus a symlink inside pointing at it
+    let outside_dir = std::path::Path::new("./test_uploads_outside_33");
+    std::fs::create_dir_all(outside_dir).unwrap();
+    let secret_name = format!("ben-secret-{}.txt", Uuid::new_v4());
+    let secret_path = outside_dir.join(&secret_name);
+    std::fs::write(&secret_path, b"OUTSIDE-SECRET").unwrap();
+    let link_name = format!("ben-link-{}.txt", Uuid::new_v4());
+    std::fs::create_dir_all("./test_uploads").unwrap();
+    // Absolute target: a symlink that really resolves to the outside file
+    let secret_abs = secret_path.canonicalize().unwrap();
+    std::os::unix::fs::symlink(&secret_abs, format!("./test_uploads/{link_name}")).unwrap();
+
+    let (order_id, item_id) = insert_paid_order(&app, buyer.id, &buyer.email, product_id).await;
+    let (status, body) = call_api(
+        &app,
+        Some(&admin),
+        reqwest::Method::POST,
+        &format!("/admin/orders/{order_id}/items/{item_id}/downloads"),
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+    let token = body["download_token"].as_str().unwrap().to_string();
+
+    let bad_paths = [
+        format!("../test_uploads_outside_33/{secret_name}"),
+        secret_abs.to_string_lossy().into_owned(),
+        link_name.clone(),
+    ];
+    for bad_path in bad_paths {
+        sqlx::query("UPDATE products SET product_type = 'digital', file_url = $1, file_size = 14 WHERE id = $2")
+            .bind(&bad_path)
+            .bind(product_id)
+            .execute(&app.db_pool)
+            .await
+            .unwrap();
+        let response = app
+            .http_client
+            .get(format!("{}/api/v1/downloads/{token}", app.base_url()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status().as_u16(),
+            400,
+            "path must be refused: {bad_path}"
+        );
+        let body = response.text().await.unwrap();
+        assert!(
+            !body.contains("OUTSIDE-SECRET"),
+            "outside bytes must never be served"
+        );
+    }
+
+    std::fs::remove_file(format!("./test_uploads/{link_name}")).ok();
+    std::fs::remove_file(&secret_path).ok();
+    std::fs::remove_dir(outside_dir).ok();
+    sqlx::query("DELETE FROM order_item_downloads WHERE order_item_id = $1")
+        .bind(item_id)
+        .execute(&app.db_pool)
+        .await
+        .ok();
+    app.cleanup().await.ok();
+}
+
+/// A product title with a quote and CRLF must not break the
+/// Content-Disposition header: the download still serves the file (200),
+/// the quoted filename is sanitized, the full name is percent-encoded in
+/// filename*, and no injected header exists. The old code unwrapped the
+/// header value and panicked the handler on CR/LF.
+#[tokio::test]
+#[ignore = "Requires PostgreSQL database with proper permissions"]
+async fn test_download_filename_header_is_safe() {
+    let app = TestApp::new().await.expect("Failed to create test app");
+    let admin = app.admin_token().await.expect("Failed to create admin");
+    let (buyer, _password) = app.create_test_customer().await.unwrap();
+    let product_id = app
+        .create_test_product("Download Name Ebook", Decimal::from(10), 10)
+        .await
+        .unwrap();
+
+    let contents = vec![9u8; 64];
+    let file_name = format!("ben-dl-name-{}.bin", Uuid::new_v4());
+    std::fs::create_dir_all("./test_uploads").unwrap();
+    std::fs::write(format!("./test_uploads/{file_name}"), &contents).unwrap();
+    sqlx::query(
+        "UPDATE products SET product_type = 'digital', file_url = $1, file_size = $2, title = $3 WHERE id = $4",
+    )
+    .bind(&file_name)
+    .bind(contents.len() as i64)
+    .bind("Evil\"Book\r\nX-Injected: yes")
+    .bind(product_id)
+    .execute(&app.db_pool)
+    .await
+    .unwrap();
+
+    let (order_id, item_id) = insert_paid_order(&app, buyer.id, &buyer.email, product_id).await;
+    let (status, body) = call_api(
+        &app,
+        Some(&admin),
+        reqwest::Method::POST,
+        &format!("/admin/orders/{order_id}/items/{item_id}/downloads"),
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+    let token = body["download_token"].as_str().unwrap().to_string();
+
+    let response = app
+        .http_client
+        .get(format!("{}/api/v1/downloads/{token}", app.base_url()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        response.status().as_u16(),
+        200,
+        "a weird title must not 500"
+    );
+    assert!(
+        response.headers().get("x-injected").is_none(),
+        "no header may be injected through the title"
+    );
+    let disposition = response
+        .headers()
+        .get(reqwest::header::CONTENT_DISPOSITION)
+        .expect("disposition present")
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(disposition.starts_with("attachment; filename=\""));
+    assert!(disposition.contains("filename*=UTF-8''Evil%22Book%0D%0AX-Injected%3A%20yes"));
+    let quoted = disposition
+        .split("filename=\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap();
+    assert!(
+        quoted.chars().all(|c| c.is_ascii_graphic() && c != '\\'),
+        "quoted filename sanitized: {quoted}"
+    );
+    assert_eq!(response.bytes().await.unwrap().to_vec(), contents);
+
+    std::fs::remove_file(format!("./test_uploads/{file_name}")).ok();
+    sqlx::query("DELETE FROM order_item_downloads WHERE order_item_id = $1")
+        .bind(item_id)
+        .execute(&app.db_pool)
+        .await
+        .ok();
+    app.cleanup().await.ok();
+}
+
+/// Test-webhook refuses internal targets before connecting: a URL pointing
+/// at loopback (literal or resolved), and plain http in production mode,
+/// are 400s and the local listener never sees a connection. The old route
+/// fetched any URL and echoed the response body.
+#[tokio::test]
+#[ignore = "Requires PostgreSQL database with proper permissions"]
+async fn test_test_webhook_refuses_internal_targets_without_connecting() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let app = TestApp::new().await.expect("Failed to create test app");
+    let admin = app.admin_token().await.expect("Failed to create admin");
+    let (buyer, password) = app.create_test_customer().await.unwrap();
+    let buyer_token = app.login(&buyer.email, &password).await.unwrap();
+
+    // A local listener that counts connections; the guard must refuse
+    // before any request reaches it.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = listener.local_addr().unwrap();
+    let connections = Arc::new(AtomicUsize::new(0));
+    let counter = connections.clone();
+    let listener_task = tokio::spawn(async move {
+        loop {
+            let Ok((socket, _)) = listener.accept().await else {
+                break;
+            };
+            counter.fetch_add(1, Ordering::SeqCst);
+            drop(socket);
+        }
+    });
+
+    // Create refuses internal targets up front: nothing internal is ever
+    // stored for a future dispatcher to inherit.
+    let bad_urls = [
+        format!("http://{target_addr}/hook"),  // http + loopback literal
+        format!("https://{target_addr}/hook"), // loopback literal under https
+        "https://localhost/hook".to_string(),  // resolves to loopback
+        "http://example.com/hook".to_string(), // http in production mode
+        "https://[::1]/hook".to_string(),      // IPv6 loopback literal
+    ];
+    for url in &bad_urls {
+        let response = app
+            .http_client
+            .post(format!("{}/api/v1/admin/webhooks", app.base_url()))
+            .bearer_auth(&admin)
+            .json(&serde_json::json!({
+                "name": "ssrf-test",
+                "url": url,
+                "events": ["order.paid"],
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 400, "create must refuse {url}");
+    }
+
+    // A public URL passes create and update; an internal one is refused on
+    // update too.
+    let response = app
+        .http_client
+        .post(format!("{}/api/v1/admin/webhooks", app.base_url()))
+        .bearer_auth(&admin)
+        .json(&serde_json::json!({
+            "name": "ssrf-public",
+            "url": "https://8.8.8.8/hook",
+            "events": ["order.paid"],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 200, "public create");
+    let body: serde_json::Value = response.json().await.unwrap();
+    let public_id = body["id"].as_str().unwrap().to_string();
+    let response = app
+        .http_client
+        .put(format!(
+            "{}/api/v1/admin/webhooks/{public_id}",
+            app.base_url()
+        ))
+        .bearer_auth(&admin)
+        .json(&serde_json::json!({ "url": "https://1.1.1.1/hook" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 200, "public update");
+    for url in ["http://127.0.0.1:9/hook", "https://localhost/hook"] {
+        let response = app
+            .http_client
+            .put(format!(
+                "{}/api/v1/admin/webhooks/{public_id}",
+                app.base_url()
+            ))
+            .bearer_auth(&admin)
+            .json(&serde_json::json!({ "url": url }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 400, "update must refuse {url}");
+    }
+
+    // The delivery gate still holds for rows that predate it: insert the
+    // refused URLs directly, as a legacy row would sit in the DB.
+    let mut webhook_ids = Vec::new();
+    for url in &bad_urls {
+        let id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO webhooks (id, name, url, secret, events, is_active, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, true, NOW(), NOW())",
+        )
+        .bind(id)
+        .bind("ssrf-legacy")
+        .bind(url)
+        .bind("0000000000000000000000000000000000000000000000000000000000000000")
+        .bind(vec!["order.paid".to_string()])
+        .execute(&app.db_pool)
+        .await
+        .unwrap();
+        webhook_ids.push(id.to_string());
+    }
+
+    // Every test delivery is refused as a client error, with a reason
+    for id in &webhook_ids {
+        let response = app
+            .http_client
+            .post(format!(
+                "{}/api/v1/admin/webhooks/{id}/test",
+                app.base_url()
+            ))
+            .bearer_auth(&admin)
+            .json(&serde_json::json!({ "event_type": "order.paid" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 400, "test {id}");
+        let body: serde_json::Value = response.json().await.unwrap();
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("Validation error"),
+            "{body}"
+        );
+        assert!(
+            body.get("response_body").is_none(),
+            "no body is ever echoed"
+        );
+    }
+    assert_eq!(
+        connections.load(Ordering::SeqCst),
+        0,
+        "the guard must refuse before connecting"
+    );
+
+    // An unsubscribed event is a client error; an unknown webhook is 404;
+    // a customer cannot test webhooks at all
+    let id = &webhook_ids[0];
+    let response = app
+        .http_client
+        .post(format!(
+            "{}/api/v1/admin/webhooks/{id}/test",
+            app.base_url()
+        ))
+        .bearer_auth(&admin)
+        .json(&serde_json::json!({ "event_type": "order.shipped" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 400);
+    let response = app
+        .http_client
+        .post(format!(
+            "{}/api/v1/admin/webhooks/{}/test",
+            app.base_url(),
+            Uuid::new_v4()
+        ))
+        .bearer_auth(&admin)
+        .json(&serde_json::json!({ "event_type": "order.paid" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 404);
+    let response = app
+        .http_client
+        .post(format!(
+            "{}/api/v1/admin/webhooks/{id}/test",
+            app.base_url()
+        ))
+        .bearer_auth(&buyer_token)
+        .json(&serde_json::json!({ "event_type": "order.paid" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 403);
+
+    listener_task.abort();
+    for id in webhook_ids.iter().chain(std::iter::once(&public_id)) {
+        sqlx::query("DELETE FROM webhook_deliveries WHERE webhook_id = $1::uuid")
+            .bind(id)
+            .execute(&app.db_pool)
+            .await
+            .ok();
+        sqlx::query("DELETE FROM webhooks WHERE id = $1::uuid")
+            .bind(id)
+            .execute(&app.db_pool)
+            .await
+            .ok();
+    }
     app.cleanup().await.ok();
 }
 
@@ -3844,6 +4618,8 @@ async fn test_offline_catalogue() {
     app.cleanup().await.ok();
 }
 
+// ---- Refresh-token sessions (redo of tranKILL #36) ----
+
 /// POST a JSON body, optionally with a bearer token; returns the status and JSON body
 async fn post_json(
     app: &TestApp,
@@ -3878,6 +4654,47 @@ async fn refresh(app: &TestApp, token: &str) -> (u16, Option<String>) {
     let body = serde_json::json!({ "refresh_token": token });
     let (status, body) = post_json(app, "/auth/refresh", body, None).await;
     (status, body["refresh_token"].as_str().map(str::to_string))
+}
+
+/// A password reset token for the customer, bound to their current password
+/// (as the reset request issues it)
+async fn reset_token(app: &TestApp, customer_id: Uuid, email: &str) -> String {
+    let hash: Option<String> =
+        sqlx::query_scalar("SELECT password_hash FROM customers WHERE id = $1")
+            .bind(customer_id)
+            .fetch_one(&app.db_pool)
+            .await
+            .unwrap();
+    app.app_state
+        .auth_service
+        .generate_password_reset_token(customer_id, email, hash.as_deref())
+        .unwrap()
+}
+
+/// Mint a pre-upgrade refresh token: valid signature, type and expiry, but no
+/// session claims — exactly what a client holding an old token presents.
+fn legacy_refresh_token(customer_id: Uuid, iat: i64, exp: i64) -> String {
+    let claims = rcommerce_core::services::JwtClaims {
+        sub: customer_id,
+        email: String::new(),
+        token_type: rcommerce_core::services::TokenType::Refresh,
+        permissions: vec!["refresh".to_string()],
+        exp,
+        iat,
+        iss: "rcommerce".to_string(),
+        aud: "rcommerce-api".to_string(),
+        sid: None,
+        jti: None,
+        amr: Vec::new(),
+        auth_time: None,
+    };
+    let secret = TestConfig::default().jwt_secret;
+    jsonwebtoken::encode(
+        &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
+        &claims,
+        &jsonwebtoken::EncodingKey::from_secret(secret.as_bytes()).unwrap(),
+    )
+    .unwrap()
 }
 
 /// Refresh tokens work once; replaying one ends the session; logout ends it too
@@ -3936,6 +4753,18 @@ async fn test_password_change_and_reset_end_sessions() {
     let (status, fresh) = post_json(&app, "/customers/me/password", anonymous, Some(&access)).await;
     assert_eq!(status, 200, "change failed: {fresh}");
     assert_eq!(refresh(&app, &other_device).await.0, 401);
+    // The other device's session ROW is revoked, not just refused by the
+    // password-changed-at check (which can mask a missing revoke when the
+    // tokens were issued in an earlier second).
+    let live: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM auth_sessions \
+         WHERE customer_id = $1 AND revoked_at IS NULL AND expires_at > NOW()",
+    )
+    .bind(customer.id)
+    .fetch_one(&app.db_pool)
+    .await
+    .unwrap();
+    assert_eq!(live, 1, "only the caller's fresh session may stay live");
     let fresh = fresh["refresh_token"].as_str().unwrap().to_string();
     let (status, fresh) = refresh(&app, &fresh).await;
     assert_eq!(status, 200);
@@ -3958,6 +4787,15 @@ async fn test_password_change_and_reset_end_sessions() {
     let (status, _) = post_json(&app, "/auth/password-reset/confirm", body, None).await;
     assert_eq!(status, 200);
     assert_eq!(refresh(&app, &fresh.unwrap()).await.0, 401);
+    let live: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM auth_sessions \
+         WHERE customer_id = $1 AND revoked_at IS NULL AND expires_at > NOW()",
+    )
+    .bind(customer.id)
+    .fetch_one(&app.db_pool)
+    .await
+    .unwrap();
+    assert_eq!(live, 0, "a reset leaves no live session");
     sign_in(&app, &customer.email, "Reset-password-2!").await;
 
     // The link works once
@@ -3965,6 +4803,361 @@ async fn test_password_change_and_reset_end_sessions() {
     let (status, _) = post_json(&app, "/auth/password-reset/confirm", body, None).await;
     assert_eq!(status, 401);
     sign_in(&app, &customer.email, "Reset-password-2!").await;
+    app.cleanup().await.ok();
+}
+
+/// A pre-upgrade token (no session) is exchanged once, but after a password
+/// reset it is refused even though no session row ever existed for it.
+#[tokio::test]
+#[ignore = "Requires PostgreSQL database with proper permissions"]
+async fn test_legacy_refresh_token_refused_after_reset() {
+    let app = TestApp::new().await.expect("Failed to create test app");
+    let (customer, password) = app.create_test_customer().await.unwrap();
+    let now = chrono::Utc::now().timestamp();
+
+    // A legacy token is exchanged exactly once for a session.
+    let legacy = legacy_refresh_token(customer.id, now - 60, now + 7 * 24 * 3600);
+    let (status, exchanged) = refresh(&app, &legacy).await;
+    assert_eq!(status, 200, "legacy exchange failed");
+    let exchanged = exchanged.expect("session refresh token");
+
+    // Replaying the SAME legacy token is refused (it was used up)...
+    assert_eq!(refresh(&app, &legacy).await.0, 401);
+    // ...but the session the first exchange opened keeps working: a replay
+    // does not log the upgraded device out.
+    assert_eq!(refresh(&app, &exchanged).await.0, 200);
+
+    // A DIFFERENT legacy token (another device, different expiry claim) also
+    // gets its one exchange — nobody is forced to log in again.
+    let legacy2 = legacy_refresh_token(customer.id, now - 60, now + 7 * 24 * 3600 + 3600);
+    assert_eq!(refresh(&app, &legacy2).await.0, 200);
+
+    // Two concurrent exchanges of one legacy token: exactly one winner, and
+    // the winner's session survives (unlike sid reuse, the loser's attempt
+    // writes nothing).
+    let legacy3 = legacy_refresh_token(customer.id, now - 60, now + 7 * 24 * 3600 + 7200);
+    let body = serde_json::json!({ "refresh_token": legacy3 });
+    let url = format!("{}/api/v1/auth/refresh", app.base_url());
+    let (a, b) = tokio::join!(
+        app.http_client.post(&url).json(&body).send(),
+        app.http_client.post(&url).json(&body).send()
+    );
+    let a = a.unwrap();
+    let b = b.unwrap();
+    let statuses = [a.status().as_u16(), b.status().as_u16()];
+    assert!(
+        statuses.contains(&200) && statuses.contains(&401),
+        "expected one winner and one refusal, got {statuses:?}"
+    );
+    let winner = if a.status().as_u16() == 200 { a } else { b };
+    let wbody: serde_json::Value = winner.json().await.unwrap();
+    let winner_token = wbody["refresh_token"].as_str().unwrap().to_string();
+    assert_eq!(refresh(&app, &winner_token).await.0, 200);
+
+    // Reset the password (the stolen-token scenario).
+    let token = reset_token(&app, customer.id, &customer.email).await;
+    let body = serde_json::json!({ "token": token, "password": "Reset-password-3!" });
+    assert_eq!(
+        post_json(&app, "/auth/password-reset/confirm", body, None)
+            .await
+            .0,
+        200
+    );
+
+    // Every exchanged session is dead (sessions revoked)...
+    assert_eq!(refresh(&app, &exchanged).await.0, 401);
+    assert_eq!(refresh(&app, &winner_token).await.0, 401);
+    // ...and a legacy token issued before the reset is refused outright by
+    // the password_changed_at check, even though it carries no session to
+    // revoke and was never exchanged (distinct expiry claim = distinct hash).
+    let stolen = legacy_refresh_token(customer.id, now - 60, now + 7 * 24 * 3600 + 10800);
+    assert_eq!(refresh(&app, &stolen).await.0, 401);
+
+    // A legacy token inside the signature-verification expiry leeway (exp
+    // already past) must not open an already-expired session. Fresh
+    // customer: no password stamp may mask the check.
+    let (cl, _) = app.create_test_customer().await.unwrap();
+    let now2 = chrono::Utc::now().timestamp();
+    let stale = legacy_refresh_token(cl.id, now2 - 3600, now2 - 30);
+    let (st, bd) = refresh(&app, &stale).await;
+    assert_eq!(
+        st, 401,
+        "expired-within-leeway legacy token accepted: {bd:?}"
+    );
+
+    // The new password signs in normally.
+    sign_in(&app, &customer.email, "Reset-password-3!").await;
+    let _ = password;
+    app.cleanup().await.ok();
+}
+
+/// Two concurrent refreshes with one token: exactly one wins; the loser's
+/// attempt counts as reuse and ends the session family, so the winner's
+/// successor is dead too. Clients must not refresh in parallel (the
+/// storefront serialises across tabs).
+#[tokio::test]
+#[ignore = "Requires PostgreSQL database with proper permissions"]
+async fn test_concurrent_refresh_has_one_winner() {
+    let app = TestApp::new().await.expect("Failed to create test app");
+    let (customer, password) = app.create_test_customer().await.unwrap();
+    let (_, token) = sign_in(&app, &customer.email, &password).await;
+
+    let body = serde_json::json!({ "refresh_token": token });
+    let url = format!("{}/api/v1/auth/refresh", app.base_url());
+    let (a, b) = tokio::join!(
+        app.http_client.post(&url).json(&body).send(),
+        app.http_client.post(&url).json(&body).send()
+    );
+    let a = a.unwrap();
+    let b = b.unwrap();
+    let statuses = [a.status().as_u16(), b.status().as_u16()];
+    assert!(
+        statuses.contains(&200) && statuses.contains(&401),
+        "expected one winner and one refusal, got {statuses:?}"
+    );
+    let winner = if a.status().as_u16() == 200 { a } else { b };
+    let body: serde_json::Value = winner.json().await.unwrap();
+    let successor = body["refresh_token"].as_str().unwrap();
+    // The loser's attempt revoked the family.
+    assert_eq!(refresh(&app, successor).await.0, 401);
+    app.cleanup().await.ok();
+}
+
+/// Expired and revoked session rows are cleaned up at the next login.
+#[tokio::test]
+#[ignore = "Requires PostgreSQL database with proper permissions"]
+async fn test_expired_and_revoked_sessions_are_cleaned_up() {
+    let app = TestApp::new().await.expect("Failed to create test app");
+    let (customer, password) = app.create_test_customer().await.unwrap();
+    let pool = app.app_state.db.pool();
+
+    let (_, ended) = sign_in(&app, &customer.email, &password).await;
+    let body = serde_json::json!({ "refresh_token": ended });
+    assert_eq!(post_json(&app, "/auth/logout", body, None).await.0, 204);
+
+    // An expired row from long ago.
+    sqlx::query(
+        "INSERT INTO auth_sessions (id, customer_id, current_token_id, expires_at) \
+         VALUES ($1, $2, $3, NOW() - interval '1 day')",
+    )
+    .bind(Uuid::new_v4())
+    .bind(customer.id)
+    .bind(Uuid::new_v4())
+    .execute(pool)
+    .await
+    .unwrap();
+    let count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM auth_sessions WHERE customer_id = $1")
+            .bind(customer.id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(count, 2);
+
+    // Used-token records: one older than the longest refresh lifetime (30
+    // days), one recent. The next login sweeps only the old one.
+    sqlx::query(
+        "INSERT INTO legacy_refresh_used (token_hash, customer_id, used_at) \
+         VALUES ($1, $2, NOW() - interval '31 days'), ($3, $2, NOW())",
+    )
+    .bind("a".repeat(64))
+    .bind(customer.id)
+    .bind("b".repeat(64))
+    .execute(pool)
+    .await
+    .unwrap();
+
+    // The next login sweeps both and leaves only the new session.
+    sign_in(&app, &customer.email, &password).await;
+    let count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM auth_sessions WHERE customer_id = $1")
+            .bind(customer.id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(count, 1);
+    let old: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM legacy_refresh_used WHERE token_hash = $1")
+            .bind("a".repeat(64))
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        old, 0,
+        "used-token record past the longest lifetime survives"
+    );
+    let recent: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM legacy_refresh_used WHERE token_hash = $1")
+            .bind("b".repeat(64))
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(recent, 1, "recent used-token record was swept too early");
+    app.cleanup().await.ok();
+}
+
+/// The access-token window is short (30 min by default), and a reset ends the
+/// other client's session at once: its refresh token AND its already-issued
+/// access token (each request checks the token's session, `sid`).
+#[tokio::test]
+#[ignore = "Requires PostgreSQL database with proper permissions"]
+async fn test_reset_kills_refresh_and_access_window_is_short() {
+    let app = TestApp::new().await.expect("Failed to create test app");
+    let (customer, password) = app.create_test_customer().await.unwrap();
+
+    let body = serde_json::json!({ "email": customer.email, "password": password });
+    let (status, auth) = post_json(&app, "/auth/login", body, None).await;
+    assert_eq!(status, 200);
+    assert_eq!(auth["expires_in"].as_i64(), Some(30 * 60));
+
+    // Client B signs in on another device.
+    let (b_access, b_refresh) = sign_in(&app, &customer.email, &password).await;
+
+    // Client A resets the password.
+    let token = reset_token(&app, customer.id, &customer.email).await;
+    let body = serde_json::json!({ "token": token, "password": "Reset-password-4!" });
+    assert_eq!(
+        post_json(&app, "/auth/password-reset/confirm", body, None)
+            .await
+            .0,
+        200
+    );
+
+    // B's refresh is refused at once.
+    assert_eq!(refresh(&app, &b_refresh).await.0, 401);
+    // So is B's access token: its session row was revoked by the reset.
+    let url = format!("{}/api/v1/customers/me", app.base_url());
+    let resp = app
+        .http_client
+        .get(&url)
+        .bearer_auth(&b_access)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 401);
+    app.cleanup().await.ok();
+}
+
+/// Upgrading a legacy (bcrypt) hash at login is NOT a password change: it must
+/// not stamp password_changed_at, so the customer's other devices keep their
+/// sessions.
+#[tokio::test]
+#[ignore = "Requires PostgreSQL database with proper permissions"]
+async fn test_rehash_on_login_keeps_other_sessions() {
+    let app = TestApp::new().await.expect("Failed to create test app");
+    let (customer, password) = app.create_test_customer().await.unwrap();
+    let pool = app.app_state.db.pool();
+
+    // Another device signs in while the hash is still modern.
+    let (_, other_device) = sign_in(&app, &customer.email, &password).await;
+
+    // Store the SAME password as a legacy bcrypt hash (imported customer).
+    let legacy_hash = bcrypt::hash(&password, 4).unwrap();
+    sqlx::query("UPDATE customers SET password_hash = $1 WHERE id = $2")
+        .bind(&legacy_hash)
+        .bind(customer.id)
+        .execute(pool)
+        .await
+        .unwrap();
+
+    // Login verifies the bcrypt hash and upgrades it to the modern format.
+    sign_in(&app, &customer.email, &password).await;
+
+    let stamped: Option<chrono::DateTime<chrono::Utc>> =
+        sqlx::query_scalar("SELECT password_changed_at FROM customers WHERE id = $1")
+            .bind(customer.id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert!(
+        stamped.is_none(),
+        "rehash-on-login stamped password_changed_at"
+    );
+
+    // The other device's refresh still works.
+    assert_eq!(refresh(&app, &other_device).await.0, 200);
+    app.cleanup().await.ok();
+}
+
+/// Password caps are BYTES everywhere (a char count would accept CJK passwords
+/// login then refuses), and a reset token is single-use.
+#[tokio::test]
+#[ignore = "Requires PostgreSQL database with proper permissions"]
+async fn test_password_byte_caps_and_reset_single_use() {
+    let app = TestApp::new().await.expect("Failed to create test app");
+    let (customer, password) = app.create_test_customer().await.unwrap();
+    let (access, _) = sign_in(&app, &customer.email, &password).await;
+
+    // 60 CJK characters = 180 bytes: over the 128-byte login cap. Accepted
+    // here, the customer could never log in again.
+    let cjk = "密".repeat(60);
+    let body = serde_json::json!({ "current_password": password, "new_password": cjk });
+    let (status, resp) = post_json(&app, "/customers/me/password", body, Some(&access)).await;
+    assert!(
+        (400..500).contains(&status) && status != 401,
+        "180-byte password accepted: {status} {resp}"
+    );
+
+    // 129 ASCII bytes: over the cap on change AND on reset confirm.
+    let long = "a".repeat(129);
+    let body = serde_json::json!({ "current_password": password, "new_password": long });
+    let (status, _) = post_json(&app, "/customers/me/password", body, Some(&access)).await;
+    assert!(
+        (400..500).contains(&status) && status != 401,
+        "129-byte change password accepted: {status}"
+    );
+    let token = reset_token(&app, customer.id, &customer.email).await;
+    let body = serde_json::json!({ "token": token, "password": long });
+    let (status, _) = post_json(&app, "/auth/password-reset/confirm", body, None).await;
+    assert!(
+        (400..500).contains(&status) && status != 401,
+        "129-byte reset password accepted: {status}"
+    );
+
+    // A valid reset works once; the same token a second time is refused —
+    // even in the SAME second as the confirm (the password it was bound to
+    // has changed).
+    let token = reset_token(&app, customer.id, &customer.email).await;
+    let body = serde_json::json!({ "token": token, "password": "Reset-once-3!" });
+    assert_eq!(
+        post_json(&app, "/auth/password-reset/confirm", body.clone(), None)
+            .await
+            .0,
+        200
+    );
+    let (status, _) = post_json(&app, "/auth/password-reset/confirm", body, None).await;
+    assert_eq!(status, 401, "reset token replayed successfully");
+
+    // A token is bound to the password it was minted against (see
+    // `generate_password_reset_token`): once the password changes any other
+    // way, even within the same second, the token is refused.
+    let (c3, p3) = app.create_test_customer().await.unwrap();
+    let token3 = reset_token(&app, c3.id, &c3.email).await;
+    let (access3, _) = sign_in(&app, &c3.email, &p3).await;
+    let change = serde_json::json!({ "current_password": p3, "new_password": "Changed-first-3!" });
+    let (status, changed) = post_json(&app, "/customers/me/password", change, Some(&access3)).await;
+    assert_eq!(status, 200, "change failed: {changed}");
+    let body3 = serde_json::json!({ "token": token3, "password": "Reset-once-3!" });
+    assert_eq!(
+        post_json(&app, "/auth/password-reset/confirm", body3, None)
+            .await
+            .0,
+        401,
+        "a token minted before a password change must be refused"
+    );
+
+    // Two concurrent confirms with ONE token: the FOR UPDATE row lock means
+    // exactly one wins.
+    let (c4, _) = app.create_test_customer().await.unwrap();
+    let token4 = reset_token(&app, c4.id, &c4.email).await;
+    let body4 = serde_json::json!({ "token": token4, "password": "Reset-once-3!" });
+    let (a, b) = tokio::join!(
+        post_json(&app, "/auth/password-reset/confirm", body4.clone(), None),
+        post_json(&app, "/auth/password-reset/confirm", body4, None)
+    );
+    let mut statuses = [a.0, b.0];
+    statuses.sort();
+    assert_eq!(statuses, [200, 401], "concurrent confirms: {statuses:?}");
     app.cleanup().await.ok();
 }
 
@@ -4059,7 +5252,11 @@ async fn test_access_tokens_end_with_their_session() {
     app.cleanup().await.ok();
 }
 
-/// Customers edit their own name, phone and marketing consent, nothing else
+/// Customers edit their own name, phone and marketing consent, nothing else.
+/// Redo of tranKILL's #37 with the review additions: trim BEFORE validate
+/// (whitespace-only names refused), and a pin that the route cannot set
+/// email or tax_exempt even though the repository update writes them when
+/// given (admin paths).
 #[tokio::test]
 #[ignore = "Requires PostgreSQL database with proper permissions"]
 async fn test_customer_updates_own_profile() {
@@ -4104,16 +5301,39 @@ async fn test_customer_updates_own_profile() {
     assert!(me["customer"]["phone"].is_null());
     assert_eq!(me["customer"]["first_name"], "Ann");
 
-    // E-mail and tax exemption are not self-service; empty names are refused
+    // Not self-service: e-mail, tax exemption, role, verification state;
+    // empty and whitespace-only names; empty body. All refused.
     for body in [
         serde_json::json!({ "email": "other@example.com" }),
         serde_json::json!({ "tax_exempt": true }),
+        serde_json::json!({ "role": "admin" }),
+        serde_json::json!({ "email_verified": true }),
         serde_json::json!({ "last_name": "" }),
+        serde_json::json!({ "first_name": "   " }),
         serde_json::json!({}),
+        // Unknown fields must be refused even alongside a valid one —
+        // silently ignoring them would accept the request.
+        serde_json::json!({ "first_name": "Mallory", "email": "other@example.com" }),
+        serde_json::json!({ "first_name": "Mallory", "tax_exempt": true }),
+        serde_json::json!({ "first_name": "Mallory", "role": "admin" }),
     ] {
         let status = put(body.clone()).await.unwrap().status();
         assert!(status.is_client_error(), "{body} gave {status}");
     }
+
+    // The refusals changed nothing: email and tax_exempt are exactly as
+    // created, and the profile keeps its last accepted state.
+    let (email, tax_exempt, first_name): (String, bool, String) =
+        sqlx::query_as("SELECT email, tax_exempt, first_name FROM customers WHERE id = $1")
+            .bind(customer.id)
+            .fetch_one(&app.db_pool)
+            .await
+            .unwrap();
+    assert_eq!(email, customer.email);
+    assert!(!tax_exempt);
+    assert_eq!(first_name, "Ann");
+
+    // Anonymous refused
     let response = app
         .http_client
         .put(&url)
@@ -4227,8 +5447,10 @@ async fn test_catalogue_search_sort_and_price_filters() {
     app.cleanup().await.ok();
 }
 
-/// Merging a guest cart that holds a product the customer's cart already has adds the
-/// quantities (it used to fail with 500 on the cart's unique product index)
+/// Merging a guest cart that holds a product the customer's cart already has
+/// adds the quantities on ONE line (2 + 3 = 5), below the 50 cap. Regression
+/// pin: a merge that kept the larger quantity instead of adding would pass
+/// the cap test (50 + 50 → 50) but fail here.
 #[tokio::test]
 #[ignore = "Requires PostgreSQL database with proper permissions"]
 async fn test_cart_merge_adds_quantities_of_the_same_product() {
@@ -5450,6 +6672,22 @@ async fn checkout_as(
 }
 
 /// A signed-in customer's paid pickup order at `location`; its id
+/// Staff cancel `order` through the cancel route (a status change may not
+/// cancel). The cancellation of a paid order refunds it through the gateway,
+/// which the test server cannot reach, so the order is first made unpaid: a
+/// pickup order to be paid at the counter.
+async fn staff_cancel_unpaid(app: &TestApp, admin: &str, order: &str) {
+    sqlx::query("UPDATE orders SET payment_status = 'pending' WHERE id = $1::uuid")
+        .bind(order)
+        .execute(&app.db_pool)
+        .await
+        .unwrap();
+    let path = format!("/orders/{order}/cancel");
+    let body = serde_json::json!({"reason": "test"});
+    let (status, body) = send_json(app, reqwest::Method::POST, admin, &path, Some(body)).await;
+    assert_eq!(status, 200, "{body}");
+}
+
 async fn customer_pickup_order(
     app: &TestApp,
     token: &str,
@@ -6888,10 +8126,7 @@ async fn test_first_order_promotions() {
     let other_token = app.login(&other.email, &other_password).await.unwrap();
     let cancelled =
         customer_pickup_order(&app, &other_token, &other.email, location, product).await;
-    let body = serde_json::json!({"status": "cancelled"});
-    let path = format!("/orders/{cancelled}/status");
-    let (status, _) = send_json(&app, reqwest::Method::PUT, &admin, &path, Some(body)).await;
-    assert_eq!(status, 200);
+    staff_cancel_unpaid(&app, &admin, &cancelled).await;
     let cart = my_cart_with(&app, &other_token, product, 1).await;
     assert_eq!(
         money(&cart["items"][0]["unit_price"]),
@@ -7303,11 +8538,7 @@ async fn test_loyalty_points_earned_redeemed_and_given_back() {
         Decimal::ONE,
         "100 points x 0.01: {placed}"
     );
-    // staff cancel it (a paid order's own cancellation refunds through the gateway)
-    let cancel = format!("/orders/{second}/status");
-    let body = serde_json::json!({"status": "cancelled"});
-    let (status, _) = send_json(&app, reqwest::Method::PUT, &admin, &cancel, Some(body)).await;
-    assert_eq!(status, 200);
+    staff_cancel_unpaid(&app, &admin, &second).await;
     let refunded: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM loyalty_entries WHERE order_id = $1::uuid AND kind = 'refund'",
     )
@@ -7727,8 +8958,9 @@ async fn dated_order(
     sqlx::query_scalar(
         "WITH o AS ( \
            INSERT INTO orders (order_number, customer_id, customer_email, company_id, subtotal, \
-                               tax_total, total, status, payment_status, metadata, created_at) \
-           VALUES ($1, $2, $3, $4, $5, $5 * 0.21, $5 * 1.21, 'completed', 'paid', \
+                               tax_total, total, status, payment_status, fulfillment_status, \
+                               metadata, created_at) \
+           VALUES ($1, $2, $3, $4, $5, $5 * 0.21, $5 * 1.21, 'completed', 'paid', 'delivered', \
                    jsonb_build_object('fulfillment_location_id', $6::text), $7) \
            RETURNING id) \
          INSERT INTO order_items (order_id, product_id, title, quantity, price, subtotal, total) \
@@ -9978,28 +11210,6 @@ async fn test_staff_must_sign_in_with_a_second_factor() {
     assert_eq!(status, 409, "{body}");
     let (status, _) = delete_json(&app, "/customers/me/security/passkeys/AAAA", &access).await;
     assert_eq!(status, 404);
-    // A Manager's token without a second factor writes nothing
-    sqlx::query("UPDATE customers SET role = 'manager' WHERE id = $1")
-        .bind(staff.id)
-        .execute(&app.db_pool)
-        .await
-        .unwrap();
-    let role = rcommerce_core::models::CustomerRole::Manager;
-    let manager = app
-        .app_state
-        .auth_service
-        .generate_access_token(staff.id, &staff.email, &role)
-        .unwrap();
-    let (status, _) = admin_api_call(
-        &app,
-        &manager,
-        Method::POST,
-        "/products",
-        Some(staff_test_product()),
-    )
-    .await;
-    assert!(status == 401 || status == 403, "status {status}");
-    make_admin(&app, &staff).await;
     // A refreshed session keeps the second factor
     let refresh_token = session["refresh_token"].as_str().unwrap();
     let body = serde_json::json!({ "refresh_token": refresh_token });
@@ -10039,6 +11249,28 @@ async fn test_staff_must_sign_in_with_a_second_factor() {
             .0,
         401
     );
+    // A Manager's token without a second factor writes nothing (last: a role
+    // change ends the staff member's sessions, see 067_admin_sessions.sql)
+    sqlx::query("UPDATE customers SET role = 'manager' WHERE id = $1")
+        .bind(staff.id)
+        .execute(&app.db_pool)
+        .await
+        .unwrap();
+    let role = rcommerce_core::models::CustomerRole::Manager;
+    let manager = app
+        .app_state
+        .auth_service
+        .generate_access_token(staff.id, &staff.email, &role)
+        .unwrap();
+    let (status, _) = admin_api_call(
+        &app,
+        &manager,
+        Method::POST,
+        "/products",
+        Some(staff_test_product()),
+    )
+    .await;
+    assert!(status == 401 || status == 403, "status {status}");
     app.cleanup().await.ok();
 }
 
@@ -10360,8 +11592,9 @@ async fn test_cart_reminders_follow_the_schedule_and_the_consent() {
 
     // An order since the cart changed stops it; so does a "no"
     let order: Uuid = sqlx::query_scalar(
-        "INSERT INTO orders (order_number, customer_id, customer_email, total, status, created_at) \
-         VALUES ($1, $2, $3, 21.78, 'confirmed', NOW()) RETURNING id",
+        "INSERT INTO orders (order_number, customer_id, customer_email, total, status, \
+                             fulfillment_status, created_at) \
+         VALUES ($1, $2, $3, 21.78, 'confirmed', 'pending', NOW()) RETURNING id",
     )
     .bind(format!("RMD-{}", Uuid::new_v4().simple()))
     .bind(customer.id)

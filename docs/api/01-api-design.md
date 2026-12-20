@@ -52,6 +52,15 @@ For customer and admin user sessions. JWT tokens are short-lived (24 hours by de
 `first_name` and `last_name` at most 100 characters, `email` at most 255 and `phone` at most 50.
 Longer values are rejected with `400 Validation error` before the password is hashed.
 
+**Disposable e-mail domains**: registration, checkout (`customer_email`),
+newsletter signup and the contact form refuse addresses on disposable /
+temporary-inbox domains (and their subdomains) with `400` and the message
+"Please use a permanent email address" (prefixed `Validation error: ` on
+routes that answer with the standard error body). Not checked: login,
+password reset and resend-verification (same generic answers as before), a
+signed-in customer checking out with the address already on their account,
+and admin callers. Configure under `[disposable_email]` in the config file.
+
 **Login:**
 ```bash
 POST /api/v1/auth/login
@@ -86,8 +95,9 @@ Authorization: Bearer eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9...
 ```
 
 **Token expiration:**
-- Access token: 24 hours (configurable via `security.jwt.expiry_hours`); `expires_in`
-  reports the configured lifetime in seconds
+- Access token: 30 minutes by default (`security.jwt.expiry_minutes`); the legacy
+  `security.jwt.expiry_hours`, when set, overrides it in whole hours. `expires_in`
+  reports the configured lifetime in seconds.
 - Refresh token: 7 days (`security.jwt.refresh_expiry_hours`), 30 days with
   `"remember_me": true`
 
@@ -104,19 +114,23 @@ POST /api/v1/auth/refresh
 { "refresh_token": "..." }
 ```
 ```json
-{ "access_token": "...", "refresh_token": "...", "token_type": "Bearer", "expires_in": 86400 }
+{ "access_token": "...", "refresh_token": "...", "token_type": "Bearer", "expires_in": 1800 }
 ```
 
 - `POST /api/v1/auth/logout` with `{ "refresh_token": "..." }` ends that session
   (`204`).
 - `POST /api/v1/customers/me/password` (JWT) with
   `{ "current_password": "...", "new_password": "..." }` changes the password
-  (8 to 128 characters). A wrong current password is a validation error (not
+  (8 to 128 bytes). A wrong current password is a validation error (not
   `401`), counted by the login throttle. Every session of the account ends and
-  the response carries fresh tokens, in the refresh response's shape.
+  the response carries fresh tokens, in the refresh response's shape. Browser
+  admin sessions (cookie) cannot change the password here.
 - A password reset (`POST /api/v1/auth/password-reset/confirm`) also ends every
   session. A reset link names the password it replaces, so it works once: after it
   is used, or after any password change, it gets `401 Unauthorized`.
+- Both change and reset stamp `password_changed_at`, so refresh refuses any token
+  issued before it, **including legacy tokens that carry no session**. The password
+  is capped at 128 bytes everywhere (login, registration, change, reset).
 - Access tokens name their session (`sid` claim) and end with it: after a
   logout, a password change or reset, a replayed refresh token or an admin's
   2FA reset, they get `401 Unauthorized` on protected and admin routes (optional
@@ -125,8 +139,17 @@ POST /api/v1/auth/refresh
   once on that process, so another process behind the same load balancer can
   accept the token for up to 30 seconds more. Tokens issued before this change
   carry no `sid` and stay valid until they expire.
-- Refresh tokens issued before sessions existed are accepted once and exchanged
-  for a session that ends when the old token would have expired.
+- Refresh tokens issued before sessions existed are exchanged exactly once
+  (recorded in `legacy_refresh_used`) for a session that ends when the old token
+  would have expired. A replay is refused; the session the first exchange opened
+  keeps working.
+- Expired and ended session rows are deleted at the customer's next sign-in, plus
+  a bounded global sweep (500 rows per sign-in) for customers who never return;
+  used-token records older than the longest refresh lifetime are deleted at the
+  same point.
+- Upgrading a legacy password hash (PHPass/bcrypt) at login is not a password
+  change: it does not stamp `password_changed_at`, so other devices keep their
+  sessions.
 
 **Token types:** only access tokens authenticate API requests. Refresh tokens are
 accepted by `POST /api/v1/auth/refresh` only, and password-reset and e-mail
@@ -280,10 +303,10 @@ and checkout operation. Guest cart UUIDs are bearer capabilities.
 | POST | `/api/v1/customers/me/password` | JWT | Change password; ends every session |
 | POST | `/api/v1/carts/merge` | JWT | Merge guest cart |
 | GET | `/api/v1/customers` | JWT | List customers |
-| GET/POST | `/api/v1/orders` | JWT | List or directly create orders |
+| GET | `/api/v1/orders` | JWT | List orders (orders are created through checkout) |
 | POST | `/api/v1/orders/:id/fulfillments` | Admin JWT | Manually fulfill an entire order |
-| * | `/api/v1/payments/*` | JWT | Payment operations (refunds additionally require admin) |
-| * | `/api/v1/payment-methods/*` | JWT | Saved payment methods |
+| GET | `/api/v1/payments/:id` | JWT | Payment status (own orders only) |
+| POST | `/api/v1/payments/:id/refund` | Admin JWT | Refund a payment |
 | GET | `/api/v1/products` | API Key | List products (search, sort, price range: see 07-catalogue-listing.md) |
 | POST | `/api/v1/products` | API Key | Create product |
 
@@ -565,33 +588,29 @@ POST   /v1/carts/merge              # Merge guest cart to customer cart
 
 ### Payments (v1) ✅ Fully Implemented
 
-The Payments API provides a provider-agnostic interface where all payment processing happens server-side. The frontend sends card data to R Commerce, which then communicates with payment providers.
+Payments are provider-agnostic and processed server-side, and they are created
+only by the checkout flow (`/v1/checkout/initiate` → `shipping` → `confirm` →
+`complete`). There is no endpoint that initiates a payment directly or accepts
+raw card data outside checkout, and no saved-card endpoints.
 
 ```
-POST   /v1/payments/methods         # Get available payment methods for checkout
-POST   /v1/payments                 # Initiate payment (server-side processing)
-GET    /v1/payments/:id             # Get payment status
-POST   /v1/payments/:id/complete    # Complete 3DS/redirect action
-POST   /v1/payments/:id/refund      # Process refund
-
-POST   /v1/payment-methods          # Save payment method for customer
-GET    /v1/customers/:id/payment-methods  # List saved payment methods
-DELETE /v1/payment-methods/:token   # Delete saved payment method
+GET    /v1/payments/:id             # Get payment status (owner or admin)
+POST   /v1/payments/:id/refund      # Process refund (admin only)
 
 POST   /v1/webhooks/:gateway       # Receive webhooks from payment providers
 ```
 
-All payment and saved-method endpoints require JWT; customers can access only
-their own orders, payments, and saved methods, and refunds require admin.
-Direct initiation persists the provider intent ID and status, and later actions
-use the stored gateway. `save_payment_method = true` on direct initiation is
-rejected in favor of `POST /payment-methods`. Saved methods use a per-gateway
-provider-customer mapping and local SHA-256 token hashes for ownership checks.
-Airwallex amounts use major currency units.
+Payment endpoints require JWT; customers can access only payments on their own
+orders, and refunds require admin. `:id` is the local payment UUID or
+`<gateway>:<provider_payment_id>`; a bare provider identifier that matches more
+than one gateway is rejected. Refunds and status refreshes use the gateway
+stored on the payment, with no fallback. Airwallex amounts use major currency
+units.
 
 Checkout's default gateway is strictly `mock`, `stripe`, or `airwallex`. Mock is
-registered only with `payment.test_mode = true`; a real selection must be
-enabled with credentials. Invalid selections fail at startup without fallback,
+compiled only with the `mock-gateway` cargo feature (development and test
+tooling) and registered only with `payment.test_mode = true`; a release build
+refuses both. A real selection must be enabled with credentials. Invalid selections fail at startup without fallback,
 and production uses `test_mode = false`.
 
 **Supported Payment Gateways:**
@@ -624,6 +643,39 @@ GET    /v1/downloads/:token/info                           # Count, limit and ex
 GET    /v1/orders/:id/downloads                            # An order's downloads (its customer, or an admin)
 POST   /v1/admin/orders/:id/items/:item_id/downloads       # New download link for an order item (admin)
 ```
+
+Webhook URLs pass the same SSRF gate at create and update time, so an
+internal target can never be stored for a future dispatcher. Test
+deliveries are SSRF-hardened: https only (http only when
+`payment.test_mode` is on), internal addresses (loopback, private,
+link-local, CGNAT, ULA, deprecated site-local `fec0::/10`, discard-only
+`100::/64`, multicast, unspecified, reserved 240/4,
+192.0.0/24, 198.18/15, 192.88.99/24, documentation ranges, IPv4-mapped,
+and transition mechanisms — NAT64, 6to4, Teredo — judged by their
+embedded IPv4) are refused before connecting, the connection is pinned
+to the checked address, no redirects are followed, and the answer
+carries only the status code and latency — never the response body.
+
+### Digital Downloads
+
+```
+GET    /v1/downloads/:token                                # Download the file (the token is the credential)
+GET    /v1/downloads/:token/info                           # Count, limit and expiry of a download
+GET    /v1/orders/:id/downloads                            # An order's downloads (its customer, or an admin)
+POST   /v1/admin/orders/:id/items/:item_id/downloads       # New download link for an order item (admin)
+```
+
+The customer-facing list requires a paid, unrefunded order owned by the
+caller; anything else answers 404. The download count is incremented
+atomically, so parallel requests cannot exceed the product's download
+limit; expired and exhausted links answer 400. The count is consumed even
+if reading the file afterwards fails (for example an admin misconfigured
+the product's file path). The streamed file is confined to the storage
+upload directory: a product `file_url` that traverses outside it (parent
+path, absolute path, or symlink) is refused with 400. The
+`Content-Disposition` filename is sanitized (ASCII, no quotes or control
+characters) and the full product title is carried percent-encoded as
+`filename*=UTF-8''…`.
 
 **Webhook Events:**
 - `order.created` - New order placed
@@ -892,7 +944,9 @@ GET /v1/orders?page=2&per_page=50
 
 **Default Values:**
 - `page`: 1
-- `per_page`: 20 (min: 1, max: 100)
+- `per_page`: 20 (min: 1, max: 100) — except the customer order list
+  (`GET /v1/orders`), which defaults to 10 and caps at 50; invalid values
+  are refused there with 400
 
 **Response Meta:**
 ```json

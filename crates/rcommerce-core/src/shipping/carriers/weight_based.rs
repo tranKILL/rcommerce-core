@@ -1,3 +1,21 @@
+// Copyright (C) 2026 PDG Global Limited (Hong Kong)
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// This file is part of rCommerce.
+//
+// rCommerce is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published
+// by the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// rCommerce is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with rCommerce.  If not, see <https://www.gnu.org/licenses/>.
+
 //! Weight-based shipping provider with per-zone rates
 
 use async_trait::async_trait;
@@ -251,8 +269,8 @@ fn zone(
     }
 }
 
-/// Built-in default zones (88wheels' WooCommerce rate card). Used when the
-/// configuration does not define `[shipping.weight_based] zones`.
+/// Built-in default zones, used when no `[[shipping.weight_based.zones]]`
+/// are configured. Configure your own zones for real rates.
 fn default_zones() -> Vec<ShippingZone> {
     vec![
         // United States: base $5 + $5/0.5kg
@@ -379,7 +397,7 @@ mod tests {
 
     #[test]
     fn test_macau_not_shippable() {
-        // MO was dropped from the $2.5 zone and is not in the allowlist
+        // MO is not in any default zone
         assert_eq!(cost("1.0", "MO"), None);
     }
 

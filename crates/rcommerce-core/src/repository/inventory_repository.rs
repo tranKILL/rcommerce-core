@@ -1,3 +1,21 @@
+// Copyright (C) 2026 PDG Global Limited (Hong Kong)
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// This file is part of rCommerce.
+//
+// rCommerce is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published
+// by the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// rCommerce is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with rCommerce.  If not, see <https://www.gnu.org/licenses/>.
+
 //! Inventory Repository
 //!
 //! Database repository for inventory-related operations following the repository pattern.
@@ -24,10 +42,16 @@ pub trait InventoryRepository: Send + Sync + 'static {
         location_id: Option<Uuid>,
     ) -> Result<Option<InventoryLevel>>;
 
-    /// Update inventory level
+    /// Update inventory level. NOTE: absolute write with no row lock —
+    /// callers must serialize per product (hold the product row lock) or
+    /// risk lost updates against receipts/imports/refunds. No production
+    /// caller today (see `adjust_stock`).
     async fn update_inventory_level(&self, level: &InventoryLevel) -> Result<InventoryLevel>;
 
-    /// Create inventory level
+    /// Create inventory level. NOTE: the INSERT takes an FK KEY SHARE lock
+    /// on products — a caller holding no product lock can deadlock against
+    /// product→level writers (admin edit, import, refund). No production
+    /// caller today; any future caller must hold the product row lock first.
     async fn create_inventory_level(&self, level: &InventoryLevel) -> Result<InventoryLevel>;
 
     /// List inventory levels for a location
@@ -83,7 +107,11 @@ pub trait InventoryRepository: Send + Sync + 'static {
     /// Check if product is in stock
     async fn is_in_stock(&self, product_id: Uuid, quantity: i32) -> Result<bool>;
 
-    /// Adjust stock quantity
+    /// Adjust stock quantity. NOTE: read-modify-write with no row lock and no
+    /// transaction — concurrent adjustments (or an adjustment racing a
+    /// receipt/import/refund) can lose updates. No production caller today;
+    /// any future caller must serialize per product (hold the product row
+    /// lock) or move the whole adjustment into a locked transaction.
     async fn adjust_stock(
         &self,
         product_id: Uuid,
@@ -186,7 +214,21 @@ impl InventoryRepository for PostgresInventoryRepository {
         .bind(level.cost_per_unit)
         .fetch_one(&self.db)
         .await
-        .map_err(|e| Error::Other(format!("Failed to create inventory level: {}", e)))?;
+        .map_err(|e| match &e {
+            // A duplicate level is a caller error, not an internal one. Match
+            // the NULL-safe uniqueness index by name (migration 028 dropped
+            // the old 003 constraint it subsumes) so an unrelated unique
+            // violation keeps its old mapping.
+            sqlx::Error::Database(db)
+                if db.is_unique_violation()
+                    && db.constraint() == Some("idx_inventory_levels_unique_nullsafe") =>
+            {
+                Error::validation(
+                    "Inventory level already exists for this product, variant and location",
+                )
+            }
+            _ => Error::Other(format!("Failed to create inventory level: {}", e)),
+        })?;
 
         Ok(level)
     }
@@ -232,7 +274,7 @@ impl InventoryRepository for PostgresInventoryRepository {
         .bind(reservation.location_id)
         .bind(reservation.order_id)
         .bind(reservation.quantity)
-        .bind(format!("{:?}", reservation.status).to_lowercase())
+        .bind(reservation.status)
         .bind(reservation.expires_at)
         .fetch_one(&self.db)
         .await
@@ -254,7 +296,7 @@ impl InventoryRepository for PostgresInventoryRepository {
 
     async fn find_reservations_by_order(&self, order_id: Uuid) -> Result<Vec<StockReservation>> {
         let reservations = sqlx::query_as::<_, StockReservation>(
-            "SELECT * FROM stock_reservations WHERE order_id = $1 AND status = 'active'",
+            "SELECT * FROM stock_reservations WHERE order_id = $1 AND status = 'active' ORDER BY product_id, variant_id, location_id, id",
         )
         .bind(order_id)
         .fetch_all(&self.db)
@@ -272,7 +314,7 @@ impl InventoryRepository for PostgresInventoryRepository {
         let reservation = sqlx::query_as::<_, StockReservation>(
             "UPDATE stock_reservations SET status = $1, updated_at = NOW() WHERE id = $2 RETURNING *"
         )
-        .bind(format!("{:?}", status).to_lowercase())
+        .bind(status)
         .bind(id)
         .fetch_one(&self.db)
         .await
@@ -321,7 +363,7 @@ impl InventoryRepository for PostgresInventoryRepository {
         .bind(movement.variant_id)
         .bind(movement.location_id)
         .bind(movement.quantity)
-        .bind(format!("{:?}", movement.movement_type).to_lowercase())
+        .bind(movement.movement_type)
         .bind(movement.cost_per_unit)
         .bind(&movement.reference)
         .bind(movement.notes.as_ref())
@@ -436,6 +478,7 @@ impl InventoryRepository for PostgresInventoryRepository {
         Ok(count > 0)
     }
 
+    /// See the trait doc: unlocked read-modify-write, callers must serialize.
     async fn adjust_stock(
         &self,
         product_id: Uuid,

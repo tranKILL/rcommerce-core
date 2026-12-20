@@ -1,3 +1,21 @@
+// Copyright (C) 2026 PDG Global Limited (Hong Kong)
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// This file is part of rCommerce.
+//
+// rCommerce is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published
+// by the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// rCommerce is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with rCommerce.  If not, see <https://www.gnu.org/licenses/>.
+
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -71,6 +89,11 @@ pub struct Order {
 }
 
 /// Order status
+///
+/// Every label of the `order_status` Postgres enum must be decodable
+/// here: rows written through the lifecycle enum (which includes
+/// `Shipped`/`Delivered`) are read back through this one on the API
+/// surfaces, and vice versa (migration 029, #106).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, sqlx::Type)]
 #[sqlx(type_name = "order_status", rename_all = "snake_case")]
 pub enum OrderStatus {
@@ -78,9 +101,31 @@ pub enum OrderStatus {
     Confirmed,
     Processing,
     OnHold,
+    Shipped,
+    Delivered,
     Completed,
     Cancelled,
     Refunded,
+}
+
+impl OrderStatus {
+    /// The exact `order_status` label this variant binds through sqlx
+    /// (`rename_all = "snake_case"`). API responses serialize with this,
+    /// not `Debug` lowercase, so `on_hold` keeps its underscore (#137).
+    /// Pinned against the database in tests/enum_labels.rs.
+    pub fn as_label(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Confirmed => "confirmed",
+            Self::Processing => "processing",
+            Self::OnHold => "on_hold",
+            Self::Shipped => "shipped",
+            Self::Delivered => "delivered",
+            Self::Completed => "completed",
+            Self::Cancelled => "cancelled",
+            Self::Refunded => "refunded",
+        }
+    }
 }
 
 /// Fulfillment status
@@ -96,7 +141,27 @@ pub enum FulfillmentStatus {
     Returned,
 }
 
+impl FulfillmentStatus {
+    /// The exact `fulfillment_status` label this variant binds through
+    /// sqlx; see [`OrderStatus::as_label`].
+    pub fn as_label(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Processing => "processing",
+            Self::Partial => "partial",
+            Self::Shipped => "shipped",
+            Self::Delivered => "delivered",
+            Self::Cancelled => "cancelled",
+            Self::Returned => "returned",
+        }
+    }
+}
+
 /// Payment status
+///
+/// Every label of the `payment_status` Postgres enum must be decodable
+/// here, including `partially_refunded` written through
+/// `order::PaymentStatus` (migration 029, #106).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, sqlx::Type)]
 #[sqlx(type_name = "payment_status", rename_all = "snake_case")]
 pub enum PaymentStatus {
@@ -106,6 +171,24 @@ pub enum PaymentStatus {
     Failed,
     Cancelled,
     Refunded,
+    PartiallyRefunded,
+}
+
+impl PaymentStatus {
+    /// The exact `payment_status` label this variant binds through sqlx;
+    /// see [`OrderStatus::as_label`]. `partially_refunded` keeps its
+    /// underscore (#137).
+    pub fn as_label(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Authorized => "authorized",
+            Self::Paid => "paid",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+            Self::Refunded => "refunded",
+            Self::PartiallyRefunded => "partially_refunded",
+        }
+    }
 }
 
 /// Order item
@@ -137,6 +220,13 @@ pub struct OrderItem {
     // Bundle product fields
     pub bundle_parent_id: Option<Uuid>,
     pub is_bundle_component: Option<bool>,
+    /// Snapshot of the effective pack size (units per pack) at order time.
+    #[serde(default = "default_order_item_pack_size")]
+    pub pack_size: i32,
+}
+
+fn default_order_item_pack_size() -> i32 {
+    1
 }
 
 /// Order fulfillment

@@ -1,3 +1,21 @@
+// Copyright (C) 2026 PDG Global Limited (Hong Kong)
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// This file is part of rCommerce.
+//
+// rCommerce is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published
+// by the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// rCommerce is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with rCommerce.  If not, see <https://www.gnu.org/licenses/>.
+
 use axum::{
     extract::{Path, State},
     http::StatusCode,
@@ -8,38 +26,19 @@ use axum::{
 use rust_decimal::Decimal;
 
 use rcommerce_core::order::OrderStatus as LifecycleOrderStatus;
-use rcommerce_core::tax::TaxService;
+use rcommerce_core::services::admin_audit::{self, AuditAction, AuditEvent};
 use rcommerce_core::Error;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::order_delivery::{delivery_of, OrderDelivery};
 use super::order_pickup::{fulfillment_location_of, pickup_of, OrderPickup};
+use crate::admin_audit::{record_best_effort, AuditContext};
+use crate::admin_session::{require_reconfirm, AdminSessionAuth, GuardedError};
 use crate::middleware::{staff_access::staff_can, JwtAuth};
 use crate::state::AppState;
 use axum::Extension;
 use rcommerce_core::{Action, Resource};
-
-/// Create order request from API
-#[derive(Debug, Deserialize)]
-pub struct CreateOrderRequest {
-    pub customer_id: Option<Uuid>,
-    pub customer_email: String,
-    pub billing_address_id: Option<Uuid>,
-    pub shipping_address_id: Option<Uuid>,
-    /// Shipping address for tax and shipping calculation
-    pub shipping_address: Option<rcommerce_core::models::Address>,
-    pub items: Vec<CreateOrderItem>,
-    pub notes: Option<String>,
-    pub coupon_code: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct CreateOrderItem {
-    pub product_id: Uuid,
-    pub variant_id: Option<Uuid>,
-    pub quantity: i32,
-}
 
 /// Order response
 #[derive(Debug, Serialize)]
@@ -151,6 +150,8 @@ pub struct OrderItemResponse {
     pub quantity: i32,
     pub price: Decimal,
     pub total: Decimal,
+    /// True for bundle component lines (hidden on the order page/invoice).
+    pub is_bundle_component: bool,
 }
 
 pub(crate) const ORDER_COLUMNS: &str = "id, order_number, customer_id, customer_email, currency::text AS currency_text, order_type, subtotal, tax_total, shipping_total, discount_total, total, status, payment_status, fulfillment_status, shipping_address_id, billing_address_id, payment_method, shipping_method, notes, tags, draft, subscription_id, billing_cycle, coupon_code, coupon_id, ip_address, user_agent, metadata, shipping_address, billing_address, created_at, updated_at, completed_at, cancelled_at";
@@ -163,9 +164,9 @@ pub(crate) fn order_summary(o: rcommerce_core::models::Order) -> OrderResponse {
         order_number: o.order_number,
         customer_id: o.customer_id,
         customer_email: o.customer_email,
-        status: format!("{:?}", o.status).to_lowercase(),
-        payment_status: format!("{:?}", o.payment_status).to_lowercase(),
-        fulfillment_status: format!("{:?}", o.fulfillment_status).to_lowercase(),
+        status: o.status.as_label().to_string(),
+        payment_status: o.payment_status.as_label().to_string(),
+        fulfillment_status: o.fulfillment_status.as_label().to_string(),
         currency: o.currency.to_string(),
         subtotal: o.subtotal,
         tax_total: o.tax_total,
@@ -191,6 +192,7 @@ pub(crate) fn order_summary(o: rcommerce_core::models::Order) -> OrderResponse {
 pub async fn get_order(
     State(state): State<AppState>,
     Extension(auth): Extension<JwtAuth>,
+    audit: AuditContext,
     Path(id): Path<Uuid>,
 ) -> Result<Json<OrderResponse>, (StatusCode, Json<serde_json::Value>)> {
     let order = match sqlx::query_as::<_, rcommerce_core::models::Order>(sqlx::AssertSqlSafe(
@@ -255,6 +257,7 @@ pub async fn get_order(
             quantity: i.quantity,
             price: i.price,
             total: i.total,
+            is_bundle_component: i.is_bundle_component == Some(true),
         })
         .collect();
 
@@ -302,14 +305,24 @@ pub async fn get_order(
         )
     })?;
 
+    // Admin detail views are audited; a failed insert is logged and the order
+    // is still served (see admin_audit::record_best_effort). Staff reading a
+    // customer's order count as admin activity.
+    if auth.is_admin() || order.customer_id != Some(auth.customer_id) {
+        let event = audit
+            .admin_event(&auth, AuditAction::OrderViewed)
+            .entity("order", order.id);
+        record_best_effort(state.db.pool(), &event).await;
+    }
+
     Ok(Json(OrderResponse {
         id: order.id,
         order_number: order.order_number,
         customer_id: order.customer_id,
         customer_email: order.customer_email,
-        status: format!("{:?}", order.status).to_lowercase(),
-        payment_status: format!("{:?}", order.payment_status).to_lowercase(),
-        fulfillment_status: format!("{:?}", order.fulfillment_status).to_lowercase(),
+        status: order.status.as_label().to_string(),
+        payment_status: order.payment_status.as_label().to_string(),
+        fulfillment_status: order.fulfillment_status.as_label().to_string(),
         currency: order.currency.to_string(),
         subtotal: order.subtotal,
         tax_total: order.tax_total,
@@ -329,418 +342,6 @@ pub async fn get_order(
         item_count: None,
         delivery: delivery_of(&order.metadata),
     }))
-}
-
-/// Create a new order
-///
-/// This endpoint now integrates with TaxService and ShippingService for accurate calculations.
-/// For a full checkout flow with shipping selection, use the /checkout endpoints.
-pub async fn create_order(
-    State(state): State<AppState>,
-    Extension(auth): Extension<JwtAuth>,
-    Json(request): Json<CreateOrderRequest>,
-) -> Result<(StatusCode, Json<OrderResponse>), (StatusCode, Json<serde_json::Value>)> {
-    let for_others = auth.is_admin()
-        || (request.customer_id.is_some_and(|id| id != auth.customer_id)
-            && staff_can(&state, &auth, Resource::Orders, Action::Write).await);
-    let customer_id = resolve_order_customer(&auth, request.customer_id, for_others);
-    let currency = state
-        .default_currency
-        .parse::<rcommerce_core::models::Currency>()
-        .map_err(|e| {
-            tracing::error!("Invalid configured store currency: {}", e);
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({"error": "Invalid store currency configuration"})),
-            )
-        })?;
-
-    // Validate email
-    if request.customer_email.is_empty() || !request.customer_email.contains('@') {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error": "Invalid email address"})),
-        ));
-    }
-
-    // Validate items
-    if request.items.is_empty() {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error": "Order must have at least one item"})),
-        ));
-    }
-
-    let mut order_items = Vec::new();
-    let mut subtotal = Decimal::ZERO;
-    let mut taxable_items = Vec::new();
-
-    // Process each item
-    for item in &request.items {
-        if item.quantity <= 0 {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({"error": "Quantity must be positive"})),
-            ));
-        }
-
-        // Get product details
-        let product = match sqlx::query_as::<_, rcommerce_core::models::Product>(
-            "SELECT * FROM products WHERE id = $1 AND is_active = true",
-        )
-        .bind(item.product_id)
-        .fetch_optional(state.db.pool())
-        .await
-        {
-            Ok(Some(p)) => p,
-            Ok(None) => {
-                return Err((
-                    StatusCode::BAD_REQUEST,
-                    Json(
-                        serde_json::json!({"error": format!("Product {} not found or inactive", item.product_id)}),
-                    ),
-                ));
-            }
-            Err(e) => {
-                tracing::error!("Database error: {}", e);
-                return Err((
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(serde_json::json!({"error": "Database error"})),
-                ));
-            }
-        };
-
-        // Check inventory
-        let inventory_qty: i32 =
-            match sqlx::query_scalar("SELECT inventory_quantity FROM products WHERE id = $1")
-                .bind(item.product_id)
-                .fetch_one(state.db.pool())
-                .await
-            {
-                Ok(qty) => qty,
-                Err(e) => {
-                    tracing::error!("Database error: {}", e);
-                    return Err((
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        Json(serde_json::json!({"error": "Database error"})),
-                    ));
-                }
-            };
-
-        if inventory_qty < item.quantity {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({
-                    "error": format!(
-                        "Insufficient inventory for product {}. Available: {}, Requested: {}",
-                        product.title, inventory_qty, item.quantity
-                    )
-                })),
-            ));
-        }
-
-        let item_subtotal = product.price * Decimal::from(item.quantity);
-        subtotal += item_subtotal;
-
-        // Build taxable item for tax calculation
-        taxable_items.push(rcommerce_core::tax::TaxableItem {
-            id: Uuid::new_v4(),
-            product_id: product.id,
-            quantity: item.quantity,
-            unit_price: product.price,
-            total_price: item_subtotal,
-            tax_category_id: None, // TODO: Get from product
-            is_digital: false,     // TODO: Get from product
-            title: product.title.clone(),
-            sku: product.sku.clone(),
-        });
-
-        order_items.push((product, item.quantity, item_subtotal));
-    }
-
-    // Calculate tax using TaxService if shipping address is provided
-    let (tax_total, shipping_total) = if let Some(ref address) = request.shipping_address {
-        // Calculate tax based on shipping address
-        let tax_context = rcommerce_core::tax::TaxContext {
-            customer: rcommerce_core::tax::CustomerTaxInfo {
-                customer_id,
-                is_tax_exempt: false,
-                vat_id: None,
-                exemptions: vec![],
-            },
-            shipping_address: rcommerce_core::tax::TaxAddress {
-                country_code: address.country.clone(),
-                region_code: address.state.clone(),
-                postal_code: Some(address.zip.clone()),
-                city: Some(address.city.clone()),
-            },
-            billing_address: rcommerce_core::tax::TaxAddress {
-                country_code: address.country.clone(),
-                region_code: address.state.clone(),
-                postal_code: Some(address.zip.clone()),
-                city: Some(address.city.clone()),
-            },
-            currency,
-            transaction_type: rcommerce_core::tax::TransactionType::B2C,
-        };
-
-        let tax_calculation = match state
-            .tax_service
-            .calculate_tax(&taxable_items, &tax_context)
-            .await
-        {
-            Ok(calc) => calc,
-            Err(e) => {
-                tracing::warn!("Tax calculation failed, using fallback: {}", e);
-                // Fallback to simple percentage
-                let rate = Decimal::from_str_exact("0.10").unwrap();
-                rcommerce_core::tax::TaxCalculation {
-                    total_tax: (subtotal * rate).round_dp(2),
-                    line_items: vec![],
-                    shipping_tax: Decimal::ZERO,
-                    tax_breakdown: vec![],
-                }
-            }
-        };
-
-        // Calculate shipping cost
-        let package = rcommerce_core::shipping::Package {
-            weight: Decimal::from_str_exact("0.5").unwrap()
-                * Decimal::from(order_items.iter().map(|(_, qty, _)| qty).sum::<i32>()),
-            weight_unit: "kg".to_string(),
-            length: Some(Decimal::from(30)),
-            width: Some(Decimal::from(20)),
-            height: Some(Decimal::from(15)),
-            dimension_unit: Some("cm".to_string()),
-            predefined_package: None,
-        };
-
-        let origin = rcommerce_core::models::Address {
-            id: Uuid::new_v4(),
-            customer_id: Uuid::nil(),
-            first_name: "Store".to_string(),
-            last_name: "Warehouse".to_string(),
-            company: None,
-            phone: None,
-            address1: "123 Warehouse St".to_string(),
-            address2: None,
-            city: "Los Angeles".to_string(),
-            state: Some("CA".to_string()),
-            country: "US".to_string(),
-            zip: "90210".to_string(),
-            is_default_shipping: false,
-            is_default_billing: false,
-            created_at: chrono::Utc::now(),
-            updated_at: chrono::Utc::now(),
-        };
-
-        let options = rcommerce_core::shipping::RateOptions {
-            carriers: None,
-            services: None,
-            include_insurance: false,
-            insurance_value: None,
-            signature_confirmation: false,
-            adult_signature: false,
-            saturday_delivery: false,
-            hold_for_pickup: false,
-            currency: Some(currency.to_string()),
-        };
-
-        let shipping_cost = match state.shipping_factory.get_available().first() {
-            Some(provider) => {
-                match provider
-                    .get_rates(&origin, address, &package, &options)
-                    .await
-                {
-                    Ok(rates) if !rates.is_empty() => rates[0].total_cost,
-                    _ => Decimal::ZERO, // Free shipping if no rates available
-                }
-            }
-            None => Decimal::ZERO, // Free shipping if no providers configured
-        };
-
-        (tax_calculation.total_tax, shipping_cost)
-    } else {
-        // Fallback to simple calculations if no address provided
-        let tax_rate = Decimal::from_str_exact("0.10").unwrap();
-        let tax = (subtotal * tax_rate).round_dp(2);
-        (tax, Decimal::ZERO)
-    };
-
-    let total = subtotal + tax_total + shipping_total;
-
-    // Generate order number
-    let order_number = generate_order_number().await;
-
-    let order_id = Uuid::new_v4();
-
-    // Create order
-    let create_order_query = format!(
-        r#"
-        INSERT INTO orders (
-            id, order_number, customer_id, customer_email,
-            status, payment_status, fulfillment_status,
-            currency, subtotal, tax_total, shipping_total, discount_total, total,
-            notes, tags, metadata, draft, order_type
-        )
-        VALUES (
-            $1, $2, $3, $4,
-            'pending', 'pending', 'pending',
-            $5, $6, $7, $8, 0, $9,
-            $10, ARRAY[]::TEXT[], '{{}}'::JSONB, false, 'one_time'
-        )
-        RETURNING {}
-        "#,
-        ORDER_COLUMNS
-    );
-    let order = match sqlx::query_as::<_, rcommerce_core::models::Order>(sqlx::AssertSqlSafe(
-        create_order_query,
-    ))
-    .bind(order_id)
-    .bind(&order_number)
-    .bind(customer_id)
-    .bind(&request.customer_email)
-    .bind(currency)
-    .bind(subtotal)
-    .bind(tax_total)
-    .bind(shipping_total)
-    .bind(total)
-    .bind(request.notes)
-    .fetch_one(state.db.pool())
-    .await
-    {
-        Ok(o) => o,
-        Err(e) => {
-            tracing::error!("Failed to create order: {}", e);
-            return Err((
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({"error": "Failed to create order"})),
-            ));
-        }
-    };
-
-    // Create order items and update inventory
-    for (product, quantity, item_total) in order_items {
-        let item_id = Uuid::new_v4();
-
-        if let Err(e) = sqlx::query(
-            r#"
-            INSERT INTO order_items (
-                id, order_id, product_id, variant_id,
-                quantity, price, total,
-                sku, title, variant_title, requires_shipping
-            )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, true)
-            "#,
-        )
-        .bind(item_id)
-        .bind(order_id)
-        .bind(product.id)
-        .bind(None::<Uuid>) // variant_id
-        .bind(quantity)
-        .bind(product.price)
-        .bind(item_total)
-        .bind(&product.sku)
-        .bind(&product.title)
-        .bind(None::<String>) // variant_title
-        .execute(state.db.pool())
-        .await
-        {
-            tracing::error!("Failed to create order item: {}", e);
-        }
-
-        // Update inventory on product
-        if let Err(e) = sqlx::query(
-            "UPDATE products SET inventory_quantity = inventory_quantity - $1, updated_at = NOW() WHERE id = $2"
-        )
-        .bind(quantity)
-        .bind(product.id)
-        .execute(state.db.pool())
-        .await {
-            tracing::error!("Failed to update inventory: {}", e);
-        }
-    }
-
-    // Get items for response
-    let items = match sqlx::query_as::<_, rcommerce_core::models::OrderItem>(
-        "SELECT * FROM order_items WHERE order_id = $1",
-    )
-    .bind(order_id)
-    .fetch_all(state.db.pool())
-    .await
-    {
-        Ok(items) => items,
-        Err(e) => {
-            tracing::error!("Database error: {}", e);
-            vec![]
-        }
-    };
-
-    let item_responses: Vec<OrderItemResponse> = items
-        .into_iter()
-        .map(|i| OrderItemResponse {
-            id: i.id,
-            product_id: i.product_id,
-            variant_id: i.variant_id,
-            name: i.title,
-            sku: i.sku,
-            quantity: i.quantity,
-            price: i.price,
-            total: i.total,
-        })
-        .collect();
-
-    let response = OrderResponse {
-        id: order.id,
-        order_number: order.order_number,
-        customer_id: order.customer_id,
-        customer_email: order.customer_email,
-        status: format!("{:?}", order.status).to_lowercase(),
-        payment_status: format!("{:?}", order.payment_status).to_lowercase(),
-        fulfillment_status: format!("{:?}", order.fulfillment_status).to_lowercase(),
-        currency: order.currency.to_string(),
-        subtotal: order.subtotal,
-        tax_total: order.tax_total,
-        shipping_total: order.shipping_total,
-        discount_total: order.discount_total,
-        coupon_code: order.coupon_code.clone(),
-        total: order.total,
-        items: item_responses,
-        payments: vec![],
-        billing_address: order.billing_address.clone(),
-        shipping_address: order.shipping_address.clone(),
-        notes: order.notes.clone(),
-        fulfillments: vec![],
-        created_at: order.created_at.to_rfc3339(),
-        pickup: pickup_of(&order.metadata),
-        fulfillment_location_id: fulfillment_location_of(&order.metadata),
-        item_count: None,
-        delivery: delivery_of(&order.metadata),
-    };
-
-    Ok((StatusCode::CREATED, Json(response)))
-}
-
-/// The customer an order is created for: the caller, unless it may create
-/// orders for others (global admins, staff with `orders:write`)
-fn resolve_order_customer(
-    auth: &JwtAuth,
-    requested_customer_id: Option<Uuid>,
-    for_others: bool,
-) -> Option<Uuid> {
-    if for_others {
-        requested_customer_id
-    } else {
-        Some(auth.customer_id)
-    }
-}
-
-/// Generate unique order number
-async fn generate_order_number() -> String {
-    let prefix = "ORD";
-    let timestamp = chrono::Utc::now().timestamp();
-    let random = rand::random::<u16>();
-    format!("{}{}{:05}", prefix, timestamp % 100000, random % 10000)
 }
 
 /// GET /orders/:id/invoice - Generate PDF invoice for an order
@@ -819,12 +420,19 @@ pub struct CancelOrderRequest {
 ///
 /// Releases inventory reservations and voids/refunds any payment via the
 /// order service. Admin can cancel any order; customers can cancel their own.
+///
+/// Cancelling a PAID order refunds it, so through a browser admin session it
+/// needs a fresh re-confirmation, used up by this call (403
+/// `reconfirm_required` otherwise; see `admin_session::require_reconfirm`).
+/// Bearer-token callers are unchanged.
 pub async fn cancel_order(
     State(state): State<AppState>,
     Extension(auth): Extension<JwtAuth>,
+    admin_session: Option<Extension<AdminSessionAuth>>,
+    audit: AuditContext,
     Path(id): Path<Uuid>,
     Json(request): Json<CancelOrderRequest>,
-) -> Result<Json<OrderResponse>, Error> {
+) -> Result<Json<OrderResponse>, GuardedError> {
     // Access check: admin or the order's owner
     let customer_id: Option<Uuid> =
         sqlx::query_scalar("SELECT customer_id FROM orders WHERE id = $1")
@@ -836,9 +444,11 @@ pub async fn cancel_order(
     if customer_id != Some(auth.customer_id)
         && !staff_can(&state, &auth, Resource::Orders, Action::Write).await
     {
-        return Err(Error::forbidden("Access denied"));
+        return Err(Error::forbidden("Access denied").into());
     }
 
+    // Only the admin's own words go to the audit log, not the default text.
+    let typed_reason = request.reason.clone();
     let reason = request
         .reason
         .unwrap_or_else(|| "Canceled via API".to_string());
@@ -848,8 +458,15 @@ pub async fn cancel_order(
         order_before.payment_status,
         rcommerce_core::models::PaymentStatus::Paid
     );
+    // The cancellation refunds a paid order: money moves.
+    if payment_captured {
+        require_reconfirm(&state, admin_session.as_deref()).await?;
+    }
 
-    state.order_service.cancel_order(id, reason.clone()).await?;
+    let outcome = state
+        .order_service
+        .cancel_order_with_outcome(id, reason.clone())
+        .await?;
     rcommerce_core::services::order_events::record_quietly(
         state.db.pool(),
         id,
@@ -872,6 +489,27 @@ pub async fn cancel_order(
         );
         super::email_helpers::spawn_send(&state, notification, "order-cancelled email");
     }
+    // Only reached when the cancellation succeeded. It is already committed
+    // (several pool writes and possibly a gateway refund; no transaction to
+    // join), so a failed audit insert is logged with the full event and the
+    // request still succeeds (see admin_audit::record_best_effort). Customers
+    // cancelling their own orders are not admin activity and are not logged;
+    // staff cancelling a customer's order are.
+    if auth.is_admin() || customer_id != Some(auth.customer_id) {
+        let mut before = order_status_snapshot(&order_before);
+        let mut after = order_status_snapshot(&order);
+        // Paid orders are refunded by the cancellation itself: say money moved.
+        if let Some(refund) = &outcome.refund {
+            before["refund"] = serde_json::Value::Null;
+            after["refund"] = refund_snapshot(refund);
+        }
+        let event = audit
+            .admin_event(&auth, AuditAction::OrderCancelled)
+            .entity("order", id)
+            .changes(&before, &after)
+            .reason(typed_reason.as_deref());
+        record_best_effort(state.db.pool(), &event).await;
+    }
     Ok(Json(build_order_response(&state, order).await?))
 }
 
@@ -887,14 +525,20 @@ pub struct RefundOrderRequest {
 ///
 /// Refunds via the gateway using the recorded payment transaction id, restocks
 /// the ordered items, and sets the order status to 'refunded'.
+///
+/// Through a browser admin session it needs a fresh re-confirmation, used up
+/// by this call (403 `reconfirm_required` otherwise). Bearer-token callers
+/// are unchanged.
 pub async fn refund_order(
     State(state): State<AppState>,
     Extension(auth): Extension<JwtAuth>,
+    admin_session: Option<Extension<AdminSessionAuth>>,
+    audit: AuditContext,
     Path(id): Path<Uuid>,
     Json(request): Json<RefundOrderRequest>,
-) -> Result<Json<OrderResponse>, Error> {
+) -> Result<Json<OrderResponse>, GuardedError> {
     if !staff_can(&state, &auth, Resource::Payments, Action::Write).await {
-        return Err(Error::forbidden("Admin access required"));
+        return Err(Error::forbidden("Admin access required").into());
     }
 
     let amount = match request.amount {
@@ -905,31 +549,54 @@ pub async fn refund_order(
         ),
         None => None,
     };
+    if amount.is_some_and(|amount| amount <= Decimal::ZERO) {
+        return Err(Error::validation("Refund amount must be positive").into());
+    }
 
+    let typed_reason = request.reason.clone();
     let reason = request
         .reason
         .unwrap_or_else(|| "Refunded via API".to_string());
 
     let order_before = fetch_order(&state, id).await?;
-    let refund_amount = amount.unwrap_or(order_before.total);
+    require_reconfirm(&state, admin_session.as_deref()).await?;
 
-    state
+    let outcome = state
         .order_service
-        .refund_order(id, amount, reason.clone())
+        .refund_order_with_outcome(id, amount, reason.clone())
         .await?;
-    rcommerce_core::services::order_events::record_quietly(
-        state.db.pool(),
-        id,
-        "refunded",
-        rcommerce_core::services::order_events::Actor::Staff(auth.customer_id),
-        serde_json::json!({ "amount": refund_amount, "reason": reason }),
-    )
-    .await;
-    super::order_history::after_cancel(&state, id).await;
+    if let rcommerce_core::order::RefundOutcome::Refunded { refund, .. } = &outcome {
+        rcommerce_core::services::order_events::record_quietly(
+            state.db.pool(),
+            id,
+            "refunded",
+            rcommerce_core::services::order_events::Actor::Staff(auth.customer_id),
+            serde_json::json!({ "amount": refund.amount, "reason": reason }),
+        )
+        .await;
+        super::order_history::after_cancel(&state, id).await;
+    }
 
     let order = fetch_order(&state, id).await?;
-    if !order.customer_email.is_empty() {
-        super::email_helpers::send_order_refunded_email(&state, id, refund_amount).await;
+    // An already-refunded order is answered as before (200 with the order),
+    // but nothing was refunded: no e-mail, history event or audit row.
+    if let rcommerce_core::order::RefundOutcome::Refunded { refund, .. } = &outcome {
+        if !order.customer_email.is_empty() {
+            super::email_helpers::send_order_refunded_email(&state, id, refund.amount).await;
+        }
+        // Already committed (gateway call plus several pool writes, no
+        // transaction to join): a failed audit insert is logged with the full
+        // event and the request still succeeds.
+        let mut before = order_status_snapshot(&order_before);
+        before["refund"] = serde_json::Value::Null;
+        let mut after = order_status_snapshot(&order);
+        after["refund"] = refund_snapshot(refund);
+        let event = audit
+            .admin_event(&auth, AuditAction::OrderRefunded)
+            .entity("order", id)
+            .changes(&before, &after)
+            .reason(typed_reason.as_deref());
+        record_best_effort(state.db.pool(), &event).await;
     }
     Ok(Json(build_order_response(&state, order).await?))
 }
@@ -944,6 +611,7 @@ pub struct CreateFulfillmentRequest {
 pub async fn create_fulfillment(
     State(state): State<AppState>,
     Extension(auth): Extension<JwtAuth>,
+    audit: AuditContext,
     Path(id): Path<Uuid>,
     Json(request): Json<CreateFulfillmentRequest>,
 ) -> Result<(StatusCode, Json<OrderResponse>), Error> {
@@ -956,7 +624,18 @@ pub async fn create_fulfillment(
     let tracking_number = validate_tracking_number(&request.tracking_number)?;
     let tracking_url = carrier_tracking_url(carrier, &tracking_number);
 
-    persist_manual_fulfillment(&state, id, carrier, &tracking_number, &tracking_url).await?;
+    let audit_event = audit
+        .admin_event(&auth, AuditAction::FulfillmentCreated)
+        .entity("order", id);
+    persist_manual_fulfillment(
+        &state,
+        id,
+        carrier,
+        &tracking_number,
+        &tracking_url,
+        audit_event,
+    )
+    .await?;
     super::email_helpers::send_order_shipped_email(
         &state,
         id,
@@ -973,12 +652,15 @@ pub async fn create_fulfillment(
     ))
 }
 
+/// `audit_event` is recorded in the same transaction as the fulfillment, so a
+/// committed shipment always has its audit row.
 async fn persist_manual_fulfillment(
     state: &AppState,
     order_id: Uuid,
     carrier: &str,
     tracking_number: &str,
     tracking_url: &str,
+    audit_event: AuditEvent,
 ) -> Result<(), Error> {
     let mut tx = state.db.pool().begin().await?;
     let order = sqlx::query_as::<_, rcommerce_core::models::Order>(sqlx::AssertSqlSafe(format!(
@@ -1043,6 +725,39 @@ async fn persist_manual_fulfillment(
     .bind(note)
     .execute(&mut *tx)
     .await?;
+
+    // Shipping ends the committed reservations' claim on stock: reserved drops
+    // (available unchanged) and the claims become 'fulfilled', in this same
+    // transaction, so a later refund cannot restock goods that already shipped.
+    let reservations = sqlx::query_as::<_, rcommerce_core::inventory::StockReservation>(
+        "SELECT * FROM stock_reservations WHERE order_id = $1 AND status = 'committed' ORDER BY product_id, variant_id, location_id, id",
+    )
+    .bind(order_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    for reservation in reservations {
+        state
+            .inventory_service
+            .fulfill_reservation_on(reservation.id, reservation.quantity, &mut tx)
+            .await?;
+    }
+
+    let audit_event = audit_event.changes(
+        &serde_json::json!({
+            "fulfillment_status": order.fulfillment_status.as_label(),
+            "fulfillment": null,
+        }),
+        &serde_json::json!({
+            "fulfillment_status": "shipped",
+            "fulfillment": {
+                "id": fulfillment_id,
+                "carrier": carrier,
+                "tracking_number": tracking_number,
+            },
+        }),
+    );
+    admin_audit::record(&mut *tx, &audit_event).await?;
+
     tx.commit().await?;
     Ok(())
 }
@@ -1116,15 +831,24 @@ pub struct UpdateOrderStatusRequest {
 /// PUT /orders/:id/status - Admin order status transition (admin only)
 ///
 /// The requested transition is validated against the allowed transitions in
-/// `order::lifecycle::OrderStatus::can_transition_to`.
+/// `order::lifecycle::OrderStatus::can_transition_to`. Cancelled and refunded
+/// are refused here (400): they need the cancel and refund actions, which
+/// release stock and move money.
+///
+/// Pending → confirmed accepts an order without (or before) its payment
+/// ("confirm without payment"): through a browser admin session it needs a
+/// fresh re-confirmation, used up by this call (403 `reconfirm_required`
+/// otherwise). Bearer-token callers are unchanged.
 pub async fn update_order_status(
     State(state): State<AppState>,
     Extension(auth): Extension<JwtAuth>,
+    admin_session: Option<Extension<AdminSessionAuth>>,
+    audit: AuditContext,
     Path(id): Path<Uuid>,
     Json(request): Json<UpdateOrderStatusRequest>,
-) -> Result<Json<OrderResponse>, Error> {
+) -> Result<Json<OrderResponse>, GuardedError> {
     if !staff_can(&state, &auth, Resource::Orders, Action::Write).await {
-        return Err(Error::forbidden("Admin access required"));
+        return Err(Error::forbidden("Admin access required").into());
     }
 
     let new_status = parse_order_status(&request.status)
@@ -1138,7 +862,16 @@ pub async fn update_order_status(
     ) {
         return Err(Error::validation(
             "Status not supported for orders; use the fulfillments API instead",
-        ));
+        )
+        .into());
+    }
+
+    // Cancelling and refunding are more than a label: the cancel action
+    // releases reserved stock and the refund action moves the money. A bare
+    // status change would do neither, leaving stock held and the customer
+    // unpaid while the order claims otherwise.
+    if let Some(message) = status_change_refusal(new_status) {
+        return Err(Error::validation(message).into());
     }
 
     let order = fetch_order(&state, id).await?;
@@ -1148,7 +881,13 @@ pub async fn update_order_status(
         return Err(Error::validation(format!(
             "Invalid status transition from {:?} to {:?}",
             current_status, new_status
-        )));
+        ))
+        .into());
+    }
+    if current_status == LifecycleOrderStatus::Pending
+        && new_status == LifecycleOrderStatus::Confirmed
+    {
+        require_reconfirm(&state, admin_session.as_deref()).await?;
     }
 
     state
@@ -1174,8 +913,60 @@ pub async fn update_order_status(
         super::order_history::after_cancel(&state, id).await;
     }
 
-    let order = fetch_order(&state, id).await?;
-    Ok(Json(build_order_response(&state, order).await?))
+    let order_after = fetch_order(&state, id).await?;
+    // Only reached when the update succeeded. The service commits it through
+    // the pool (no transaction to join), so a failed audit insert is logged
+    // with the full event and the request still succeeds.
+    let event = audit
+        .admin_event(&auth, AuditAction::OrderStatusChanged)
+        .entity("order", id)
+        .changes(
+            &serde_json::json!({ "status": order.status.as_label() }),
+            &serde_json::json!({ "status": order_after.status.as_label() }),
+        )
+        .reason(request.reason.as_deref());
+    record_best_effort(state.db.pool(), &event).await;
+    Ok(Json(build_order_response(&state, order_after).await?))
+}
+
+/// A gateway refund as recorded in the audit log: what moved, not how
+fn refund_snapshot(refund: &rcommerce_core::payment::Refund) -> serde_json::Value {
+    use rcommerce_core::payment::RefundStatus;
+    serde_json::json!({
+        "amount": refund.amount.to_string(),
+        "currency": refund.currency.to_ascii_uppercase(),
+        "status": match refund.status {
+            RefundStatus::Pending => "pending",
+            RefundStatus::Succeeded => "succeeded",
+            RefundStatus::Failed => "failed",
+            RefundStatus::Canceled => "canceled",
+        },
+        "gateway_refund_id": refund.id,
+    })
+}
+
+/// Target statuses the status-change endpoint refuses, with the action to
+/// use instead.
+fn status_change_refusal(status: LifecycleOrderStatus) -> Option<&'static str> {
+    match status {
+        LifecycleOrderStatus::Canceled => Some(
+            "Use POST /orders/{id}/cancel to cancel an order; a status change \
+             would not release its stock",
+        ),
+        LifecycleOrderStatus::Refunded => Some(
+            "Use POST /orders/{id}/refund to refund an order; a status change \
+             would not return the money",
+        ),
+        _ => None,
+    }
+}
+
+/// The order fields cancel and refund change, for the audit log's before/after
+fn order_status_snapshot(order: &rcommerce_core::models::Order) -> serde_json::Value {
+    serde_json::json!({
+        "status": order.status.as_label(),
+        "payment_status": order.payment_status.as_label(),
+    })
 }
 
 /// Fetch an order by id (models::Order shape used by the response builders)
@@ -1251,6 +1042,7 @@ pub(crate) async fn build_order_response(
             quantity: i.quantity,
             price: i.price,
             total: i.total,
+            is_bundle_component: i.is_bundle_component == Some(true),
         })
         .collect();
 
@@ -1290,9 +1082,9 @@ pub(crate) async fn build_order_response(
         order_number: order.order_number,
         customer_id: order.customer_id,
         customer_email: order.customer_email,
-        status: format!("{:?}", order.status).to_lowercase(),
-        payment_status: format!("{:?}", order.payment_status).to_lowercase(),
-        fulfillment_status: format!("{:?}", order.fulfillment_status).to_lowercase(),
+        status: order.status.as_label().to_string(),
+        payment_status: order.payment_status.as_label().to_string(),
+        fulfillment_status: order.fulfillment_status.as_label().to_string(),
         currency: order.currency.to_string(),
         subtotal: order.subtotal,
         tax_total: order.tax_total,
@@ -1338,6 +1130,8 @@ fn map_models_status(status: rcommerce_core::models::OrderStatus) -> LifecycleOr
         rcommerce_core::models::OrderStatus::Confirmed => LifecycleOrderStatus::Confirmed,
         rcommerce_core::models::OrderStatus::Processing => LifecycleOrderStatus::Processing,
         rcommerce_core::models::OrderStatus::OnHold => LifecycleOrderStatus::OnHold,
+        rcommerce_core::models::OrderStatus::Shipped => LifecycleOrderStatus::Shipped,
+        rcommerce_core::models::OrderStatus::Delivered => LifecycleOrderStatus::Delivered,
         rcommerce_core::models::OrderStatus::Completed => LifecycleOrderStatus::Completed,
         rcommerce_core::models::OrderStatus::Cancelled => LifecycleOrderStatus::Canceled,
         rcommerce_core::models::OrderStatus::Refunded => LifecycleOrderStatus::Refunded,
@@ -1347,10 +1141,8 @@ fn map_models_status(status: rcommerce_core::models::OrderStatus) -> LifecycleOr
 /// Router for order routes
 pub fn router() -> Router<AppState> {
     axum::Router::new()
-        .route(
-            "/orders",
-            get(super::order_list::list_orders).post(create_order),
-        )
+        // Orders are created through the `/checkout/*` flow; this route is read-only.
+        .route("/orders", get(super::order_list::list_orders))
         .route("/orders/{id}", get(get_order))
         .route("/orders/{id}/invoice", get(get_invoice))
         .route(
@@ -1383,39 +1175,16 @@ pub fn router() -> Router<AppState> {
 mod tests {
     use super::*;
 
-    fn auth(permissions: &[&str]) -> JwtAuth {
-        JwtAuth {
-            customer_id: Uuid::new_v4(),
-            email: "actor@example.com".to_string(),
-            permissions: permissions.iter().map(|p| p.to_string()).collect(),
-            ..Default::default()
-        }
-    }
-
     #[test]
-    fn non_admin_order_owner_is_always_the_authenticated_customer() {
-        for permissions in [vec!["read"], vec!["read", "write"]] {
-            let auth = auth(&permissions);
-            assert_eq!(
-                resolve_order_customer(&auth, Some(Uuid::new_v4()), false),
-                Some(auth.customer_id)
-            );
-            assert_eq!(
-                resolve_order_customer(&auth, None, false),
-                Some(auth.customer_id)
-            );
+    fn status_change_refuses_cancelled_and_refunded_only() {
+        for label in ["cancelled", "canceled", "refunded", "Refunded"] {
+            let status = parse_order_status(label).unwrap();
+            assert!(status_change_refusal(status).is_some(), "{label}");
         }
-    }
-
-    #[test]
-    fn admin_order_owner_can_be_another_customer_or_guest() {
-        let auth = auth(&["read", "write", "admin"]);
-        let customer_id = Uuid::new_v4();
-        assert_eq!(
-            resolve_order_customer(&auth, Some(customer_id), true),
-            Some(customer_id)
-        );
-        assert_eq!(resolve_order_customer(&auth, None, true), None);
+        for label in ["pending", "confirmed", "processing", "on_hold", "completed"] {
+            let status = parse_order_status(label).unwrap();
+            assert!(status_change_refusal(status).is_none(), "{label}");
+        }
     }
 
     #[test]

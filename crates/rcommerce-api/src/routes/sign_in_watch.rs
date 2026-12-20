@@ -166,6 +166,8 @@ pub(crate) async fn succeeded(
     client: &Client,
     methods: &[&str],
 ) -> String {
+    let user_agent = client.user_agent.clone();
+    crate::routes::auth::audit_admin_sign_in(state, customer, client.ip, user_agent).await;
     let device = client
         .device(state, customer.id)
         .unwrap_or_else(Uuid::new_v4);

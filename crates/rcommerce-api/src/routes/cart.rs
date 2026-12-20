@@ -1,3 +1,21 @@
+// Copyright (C) 2026 PDG Global Limited (Hong Kong)
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// This file is part of rCommerce.
+//
+// rCommerce is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published
+// by the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// rCommerce is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with rCommerce.  If not, see <https://www.gnu.org/licenses/>.
+
 //! Cart API Routes
 //!
 //! Provides endpoints for shopping cart management including:
@@ -7,7 +25,7 @@
 //! - Cart merging
 //! - Coupon application
 
-use crate::middleware::JwtAuth;
+use crate::middleware::{ClientIp, JwtAuth};
 use crate::state::AppState;
 use axum::{
     extract::{rejection::JsonRejection, Extension, Path, State},
@@ -18,6 +36,7 @@ use axum::{
 use rcommerce_core::{
     models::{
         AddToCartInput, ApplyCouponInput, CartIdentifier, CartWithItems, UpdateCartItemInput,
+        MAX_CART_LINE_QUANTITY,
     },
     services::cart_service::ProductDetails,
     Error,
@@ -126,9 +145,24 @@ pub struct AddItemRequest {
 pub async fn add_item_to_cart(
     State(state): State<AppState>,
     Extension(auth): Extension<Option<JwtAuth>>,
+    Extension(client_ip): Extension<ClientIp>,
     Path(cart_id): Path<Uuid>,
     Json(request): Json<AddItemRequest>,
 ) -> Result<Json<rcommerce_core::models::CartItem>, Error> {
+    // Per-IP cart budget, on top of the general limiter and independent of
+    // the cart: fresh guest carts must not reset it. Every add counts,
+    // including refusals — this is what makes halving probes expensive.
+    if !state
+        .cart_rate_limiter
+        .check_and_increment(client_ip.ip())
+        .await
+    {
+        return Err(Error::HttpError(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many cart requests. Please try again later.".to_string(),
+        ));
+    }
+
     let cart_with_items = get_cart_for_request(&state, cart_id, auth.as_ref()).await?;
 
     // Validate quantity
@@ -147,6 +181,16 @@ pub async fn add_item_to_cart(
         return Err(Error::not_found("Product not found"));
     }
 
+    // Per-line order cap, before any stock lookup: the accept/refuse boundary
+    // sits at a fixed policy number, never at the on-hand level. The locked
+    // cart mutation re-checks it authoritatively (existing line + increment).
+    if request.quantity > MAX_CART_LINE_QUANTITY {
+        return Err(Error::validation(format!(
+            "You can order up to {} of '{}' at a time",
+            MAX_CART_LINE_QUANTITY, product_detail.product.title
+        )));
+    }
+
     // Bundle products are expanded into their components.
     if product_detail.product.product_type == rcommerce_core::models::ProductType::Bundle {
         let components = state
@@ -158,6 +202,27 @@ pub async fn add_item_to_cart(
             return Err(Error::validation(
                 "This bundle has no components configured",
             ));
+        }
+
+        // The cap counts bundles ordered (existing parent line + this add),
+        // not the component units they expand to.
+        let existing_bundles = cart_with_items
+            .items
+            .iter()
+            .filter(|item| item.product_id == request.product_id && item.variant_id.is_none())
+            .try_fold(0_i32, |total, item| {
+                total
+                    .checked_add(item.quantity)
+                    .ok_or_else(|| Error::validation("Quantity is too large"))
+            })?;
+        let requested_bundles = existing_bundles
+            .checked_add(request.quantity)
+            .ok_or_else(|| Error::validation("Quantity is too large"))?;
+        if requested_bundles > MAX_CART_LINE_QUANTITY {
+            return Err(Error::validation(format!(
+                "You can order up to {} of '{}' at a time",
+                MAX_CART_LINE_QUANTITY, product_detail.product.title
+            )));
         }
 
         // Validate component stock availability.
@@ -188,15 +253,17 @@ pub async fn add_item_to_cart(
                 .get_product_inventory(component_product.id)
                 .await?;
             if inventory.total_available <= 0 {
+                // Name what the customer ordered (the bundle), never the
+                // short component: which component is low is a stock signal.
                 return Err(Error::validation(format!(
                     "'{}' is out of stock",
-                    component_product.title
+                    product_detail.product.title
                 )));
             }
             if required > inventory.total_available {
                 return Err(Error::validation(format!(
-                    "Only {} units of '{}' are available (needed {})",
-                    inventory.total_available, component_product.title, required
+                    "Not enough stock for '{}'",
+                    product_detail.product.title
                 )));
             }
         }
@@ -264,8 +331,10 @@ pub async fn add_item_to_cart(
         ));
     }
 
-    // Determine the entity (product or variant) being added and validate stock
-    let (target_product_id, _target_variant_id, _available_quantity) =
+    // Determine the entity (product or variant) being added and validate stock.
+    // Pack-size pricing (issue #49): quantity counts PACKS; the effective pack
+    // size is the variant's when set, otherwise the product's (NULL inherits).
+    let (target_product_id, _target_variant_id, _available_quantity, pack_size) =
         if let Some(variant_id) = request.variant_id {
             let variant = product_detail
                 .variants
@@ -276,14 +345,43 @@ pub async fn add_item_to_cart(
                 request.product_id,
                 Some(variant_id),
                 variant.inventory_quantity,
+                rcommerce_core::models::effective_pack_size(
+                    product_detail.product.pack_size,
+                    variant.pack_size,
+                ),
             )
         } else {
             (
                 request.product_id,
                 None,
                 product_detail.product.inventory_quantity,
+                product_detail.product.pack_size,
             )
         };
+
+    // Cross-line cap: the same product+variant already in the cart counts
+    // toward the limit, so adding 50 twice never reaches 100. Checked before
+    // any stock lookup; the locked mutation re-checks authoritatively.
+    let existing_quantity = cart_with_items
+        .items
+        .iter()
+        .filter(|item| {
+            item.product_id == target_product_id && item.variant_id == request.variant_id
+        })
+        .try_fold(0_i32, |total, item| {
+            total
+                .checked_add(item.quantity)
+                .ok_or_else(|| Error::validation("Quantity is too large"))
+        })?;
+    let requested_total = existing_quantity
+        .checked_add(request.quantity)
+        .ok_or_else(|| Error::validation("Quantity is too large"))?;
+    if requested_total > MAX_CART_LINE_QUANTITY {
+        return Err(Error::validation(format!(
+            "You can order up to {} of '{}' at a time",
+            MAX_CART_LINE_QUANTITY, product_detail.product.title
+        )));
+    }
 
     // Check real-time inventory availability. When a variant is selected,
     // validate against that variant's stock only — never another variant's.
@@ -299,20 +397,6 @@ pub async fn add_item_to_cart(
             .await?
             .total_available
     };
-    let existing_quantity = cart_with_items
-        .items
-        .iter()
-        .filter(|item| {
-            item.product_id == target_product_id && item.variant_id == request.variant_id
-        })
-        .try_fold(0_i32, |total, item| {
-            total
-                .checked_add(item.quantity)
-                .ok_or_else(|| Error::validation("Quantity is too large"))
-        })?;
-    let requested_total = existing_quantity
-        .checked_add(request.quantity)
-        .ok_or_else(|| Error::validation("Quantity is too large"))?;
 
     if total_available <= 0 {
         return Err(Error::validation(format!(
@@ -321,10 +405,16 @@ pub async fn add_item_to_cart(
         )));
     }
 
-    if requested_total > total_available {
+    // Stock is counted in UNITS: convert the requested packs to units with
+    // checked arithmetic (the authoritative check repeats inside the atomic
+    // cart mutation; this pre-check only gives a friendlier early error).
+    let requested_units = i64::from(requested_total)
+        .checked_mul(i64::from(pack_size))
+        .ok_or_else(|| Error::validation("Quantity is too large"))?;
+    if requested_units > i64::from(total_available) {
         return Err(Error::validation(format!(
-            "Only {} units of '{}' are available",
-            total_available, product_detail.product.title
+            "Not enough stock for '{}'",
+            product_detail.product.title
         )));
     }
 
@@ -338,23 +428,28 @@ pub async fn add_item_to_cart(
             .ok_or_else(|| Error::not_found("Product variant not found"))?;
 
         ProductDetails {
-            unit_price: variant.price,
-            original_price: variant.compare_at_price.unwrap_or(variant.price),
+            // Per-PACK price: the server-stored unit price times the effective
+            // pack size. Client-sent price/pack_size fields never reach here.
+            unit_price: variant.price * rust_decimal::Decimal::from(pack_size),
+            original_price: variant.compare_at_price.unwrap_or(variant.price)
+                * rust_decimal::Decimal::from(pack_size),
             sku: variant.sku.clone(),
             title: product_detail.product.title.clone(),
             variant_title: Some(variant.title.clone()),
             image_url: product_detail.images.first().map(|i| i.src.clone()),
             requires_shipping: variant.requires_shipping,
             is_gift_card: false,
+            pack_size,
         }
     } else {
         // Use product-level details
         ProductDetails {
-            unit_price: product_detail.product.price,
+            unit_price: product_detail.product.price * rust_decimal::Decimal::from(pack_size),
             original_price: product_detail
                 .product
                 .compare_at_price
-                .unwrap_or(product_detail.product.price),
+                .unwrap_or(product_detail.product.price)
+                * rust_decimal::Decimal::from(pack_size),
             sku: product_detail.product.sku.clone(),
             title: product_detail.product.title.clone(),
             variant_title: None,
@@ -362,6 +457,7 @@ pub async fn add_item_to_cart(
             requires_shipping: product_detail.product.requires_shipping,
             is_gift_card: product_detail.product.product_type
                 == rcommerce_core::models::ProductType::Digital,
+            pack_size,
         }
     };
 
@@ -392,14 +488,38 @@ pub struct UpdateItemRequest {
 pub async fn update_cart_item(
     State(state): State<AppState>,
     Extension(auth): Extension<Option<JwtAuth>>,
+    Extension(client_ip): Extension<ClientIp>,
     Path((cart_id, item_id)): Path<(Uuid, Uuid)>,
     Json(request): Json<UpdateItemRequest>,
 ) -> Result<Json<rcommerce_core::models::CartItem>, Error> {
-    get_cart_for_request(&state, cart_id, auth.as_ref()).await?;
+    // Same per-IP budget as add: probing by updating counts too.
+    if !state
+        .cart_rate_limiter
+        .check_and_increment(client_ip.ip())
+        .await
+    {
+        return Err(Error::HttpError(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many cart requests. Please try again later.".to_string(),
+        ));
+    }
+
+    let cart_with_items = get_cart_for_request(&state, cart_id, auth.as_ref()).await?;
 
     // Validate quantity (0 is allowed - removes item)
     if request.quantity < 0 {
         return Err(Error::validation("Quantity cannot be negative"));
+    }
+
+    // Cap pre-check before the mutation's stock lookup; the locked mutation
+    // re-checks authoritatively. An unknown item still gets the mutation's 404.
+    if let Some(item) = cart_with_items.items.iter().find(|i| i.id == item_id) {
+        if request.quantity > MAX_CART_LINE_QUANTITY {
+            return Err(Error::validation(format!(
+                "You can order up to {} of '{}' at a time",
+                MAX_CART_LINE_QUANTITY, item.title
+            )));
+        }
     }
 
     // Create update input

@@ -1,5 +1,24 @@
+// Copyright (C) 2026 PDG Global Limited (Hong Kong)
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// This file is part of rCommerce.
+//
+// rCommerce is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published
+// by the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// rCommerce is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with rCommerce.  If not, see <https://www.gnu.org/licenses/>.
+
 pub mod accounting;
 pub mod admin;
+pub mod admin_session;
 pub mod analytics;
 pub mod articles;
 pub mod auth;
@@ -65,29 +84,9 @@ pub(crate) fn require_address_phone(phone: &Option<String>) -> Result<(), rcomme
     }
 }
 
-/// The `{"error": message}` response of handlers that answer 400 when a request
-/// fails. Client errors keep their message and answer 400 (404 when something
-/// was not found); server failures (database, network...) answer their own 5xx
-/// status with a generic message, and their details only go to the log.
-pub(crate) fn error_json(
-    e: impl Into<rcommerce_core::Error>,
-) -> (axum::http::StatusCode, axum::Json<serde_json::Value>) {
-    let e = e.into();
-    let status = match e.status_code() {
-        code @ 500.. => {
-            tracing::error!(category = e.category(), "request failed: {}", e);
-            axum::http::StatusCode::from_u16(code)
-                .unwrap_or(axum::http::StatusCode::INTERNAL_SERVER_ERROR)
-        }
-        404 => axum::http::StatusCode::NOT_FOUND,
-        _ => axum::http::StatusCode::BAD_REQUEST,
-    };
-    let body = serde_json::json!({ "error": e.public_message() });
-    (status, axum::Json(body))
-}
-
 pub use accounting::accounting_router;
 pub use admin::router as admin_router;
+pub use admin_session::router as admin_session_router;
 pub use auth::protected_router as auth_protected_router;
 pub use auth::public_router as auth_public_router;
 pub use cart::protected_router as cart_protected_router;
@@ -116,6 +115,30 @@ pub use review::public_router as review_public_router;
 pub use statistics::router as statistics_router;
 pub use subscription::{admin_router as subscription_admin_router, router as subscription_router};
 pub use webhook::router as webhook_router;
+
+/// The client-safe `{"error": ...}` response for handlers that build their
+/// error JSON by hand (checkout, saved-card consents) instead of returning
+/// `Error::into_response`. One rule for the whole API:
+///
+/// - the error's OWN status is kept — 401/403/404/409/422 stay themselves,
+///   they are never flattened to 400;
+/// - client errors (4xx) keep their message;
+/// - server failures (5xx) answer their own 5xx status with a generic
+///   message, and the details are logged with the error category.
+pub(crate) fn error_json(
+    error: impl Into<rcommerce_core::Error>,
+) -> (axum::http::StatusCode, axum::Json<serde_json::Value>) {
+    let error = error.into();
+    let status = axum::http::StatusCode::from_u16(error.status_code())
+        .unwrap_or(axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+    if status.is_server_error() {
+        tracing::error!(category = error.category(), "request failed: {}", error);
+    }
+    (
+        status,
+        axum::Json(serde_json::json!({ "error": error.public_message() })),
+    )
+}
 
 /// WooCommerce-format error response
 pub fn woocommerce_error(status: u16, code: &str, message: &str) -> axum::response::Response {
@@ -150,17 +173,83 @@ mod tests {
         assert_eq!(body["error"], "Service temporarily unavailable");
     }
 
+    /// Server failures answer their own 5xx status with a generic message;
+    /// the internal details (column names, upstream hosts) never reach the
+    /// body.
     #[test]
-    fn error_json_keeps_client_errors() {
-        let (status, body) = error_json(Error::validation("Cart is empty"));
-        assert_eq!(status, 400);
-        assert!(body["error"].as_str().unwrap().contains("Cart is empty"));
-        let (status, body) = error_json(Error::payment_error("Card declined"));
-        assert_eq!(status, 400);
-        assert!(body["error"].as_str().unwrap().contains("Card declined"));
-        let (status, body) = error_json(Error::not_found("Order not found"));
-        assert_eq!(status, 404);
-        assert!(body["error"].as_str().unwrap().contains("Order not found"));
+    fn error_json_hides_server_failures_and_keeps_their_status() {
+        let db = rcommerce_core::Error::Database(sqlx::Error::ColumnNotFound(
+            "customers.secret_column".to_string(),
+        ));
+        let (status, body) = super::error_json(db);
+        assert_eq!(status, axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(body.0["error"], "Internal server error");
+        assert!(!body.0.to_string().contains("secret_column"));
+
+        let net = rcommerce_core::Error::Network(
+            "connect to https://upstream.internal:443 failed".to_string(),
+        );
+        let (status, body) = super::error_json(net);
+        assert_eq!(status, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body.0["error"], "Service temporarily unavailable");
+        assert!(!body.0.to_string().contains("upstream.internal"));
+    }
+
+    /// Client errors keep their message AND their own status — 401/403/409/422
+    /// are never flattened to 400.
+    #[test]
+    fn error_json_keeps_client_statuses_and_messages() {
+        let cases: Vec<(rcommerce_core::Error, u16, &str)> = vec![
+            (
+                rcommerce_core::Error::Unauthorized("Invalid or expired token".into()),
+                401,
+                "Invalid or expired token",
+            ),
+            (
+                rcommerce_core::Error::Forbidden("Admin access required".into()),
+                403,
+                "Admin access required",
+            ),
+            (
+                rcommerce_core::Error::NotFound("Order not found".into()),
+                404,
+                "Order not found",
+            ),
+            (
+                rcommerce_core::Error::Validation("Phone number is required".into()),
+                400,
+                "Phone number is required",
+            ),
+            (
+                rcommerce_core::Error::Payment("Card declined".into()),
+                402,
+                "Card declined",
+            ),
+            (
+                rcommerce_core::Error::HttpError(
+                    axum::http::StatusCode::CONFLICT,
+                    "Email already registered".into(),
+                ),
+                409,
+                "Email already registered",
+            ),
+            (
+                rcommerce_core::Error::HttpError(
+                    axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+                    "Coupon expired".into(),
+                ),
+                422,
+                "Coupon expired",
+            ),
+        ];
+        for (err, status, _msg) in cases {
+            // 4xx keep their full Display message (prefix included), exactly
+            // as Error::into_response has always answered it.
+            let expected = err.to_string();
+            let (got_status, body) = super::error_json(err);
+            assert_eq!(got_status.as_u16(), status);
+            assert_eq!(body.0["error"], expected);
+        }
     }
 
     #[test]

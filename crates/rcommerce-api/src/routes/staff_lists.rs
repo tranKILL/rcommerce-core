@@ -19,12 +19,16 @@ use rcommerce_core::Error;
 const DEFAULT_PER_PAGE: i64 = 50;
 const MAX_PER_PAGE: i64 = 100;
 
-/// Page and size of a list request: page from 1, size within 1..=100
-fn paging(page: Option<i64>, per_page: Option<i64>) -> (i64, i64) {
-    (
-        page.unwrap_or(1).max(1),
-        per_page.unwrap_or(DEFAULT_PER_PAGE).clamp(1, MAX_PER_PAGE),
-    )
+/// Page, size and row offset of a list request: page from 1, size within
+/// 1..=100. A page whose offset does not fit is refused (400) rather than
+/// wrapped into a negative OFFSET.
+pub(crate) fn paging(page: Option<i64>, per_page: Option<i64>) -> Result<(i64, i64, i64), Error> {
+    let page = page.unwrap_or(1).max(1);
+    let per_page = per_page.unwrap_or(DEFAULT_PER_PAGE).clamp(1, MAX_PER_PAGE);
+    let offset = (page - 1)
+        .checked_mul(per_page)
+        .ok_or_else(|| Error::validation("page is too large"))?;
+    Ok((page, per_page, offset))
 }
 
 /// `%text%` for ILIKE, with the pattern characters of `text` escaped
@@ -109,7 +113,7 @@ pub async fn list_products(
     State(state): State<AppState>,
     Query(query): Query<StaffProductQuery>,
 ) -> Result<Json<serde_json::Value>, Error> {
-    let (page, per_page) = paging(query.page, query.per_page);
+    let (page, per_page, offset) = paging(query.page, query.per_page)?;
     let order = order_by(query.sort.as_deref(), PRODUCT_SORTS, "title", "p.id")?;
     let mut count = QueryBuilder::new("SELECT COUNT(*) FROM products p");
     product_filters(&mut count, &query);
@@ -130,7 +134,7 @@ pub async fn list_products(
         .push(format!(" ORDER BY {order} LIMIT "))
         .push_bind(per_page)
         .push(" OFFSET ")
-        .push_bind((page - 1) * per_page);
+        .push_bind(offset);
     let products: Vec<StaffProduct> = select.build_query_as().fetch_all(state.db.pool()).await?;
     Ok(Json(serde_json::json!({
         "products": products,
@@ -202,7 +206,7 @@ pub async fn customer_page(
     state: &AppState,
     query: &CustomerQuery,
 ) -> Result<serde_json::Value, Error> {
-    let (page, per_page) = paging(query.page, query.per_page);
+    let (page, per_page, offset) = paging(query.page, query.per_page)?;
     let order = order_by(query.sort.as_deref(), CUSTOMER_SORTS, "-since", "id")?;
     let mut count = QueryBuilder::new("SELECT COUNT(*) FROM customers");
     customer_filters(&mut count, query);
@@ -220,7 +224,7 @@ pub async fn customer_page(
         .push(format!(" ORDER BY {order} LIMIT "))
         .push_bind(per_page)
         .push(" OFFSET ")
-        .push_bind((page - 1) * per_page);
+        .push_bind(offset);
     let customers: Vec<StaffCustomer> = select.build_query_as().fetch_all(state.db.pool()).await?;
     Ok(serde_json::json!({
         "customers": customers,
@@ -239,9 +243,17 @@ mod tests {
 
     #[test]
     fn paging_is_bounded() {
-        assert_eq!(paging(None, None), (1, 50));
-        assert_eq!(paging(Some(0), Some(500)), (1, 100));
-        assert_eq!(paging(Some(3), Some(0)), (3, 1));
+        assert_eq!(paging(None, None).unwrap(), (1, 50, 0));
+        assert_eq!(paging(Some(0), Some(500)).unwrap(), (1, 100, 0));
+        assert_eq!(paging(Some(3), Some(0)).unwrap(), (3, 1, 2));
+        assert_eq!(paging(Some(3), Some(10)).unwrap(), (3, 10, 20));
+    }
+
+    #[test]
+    fn a_page_past_any_offset_is_refused() {
+        // (page - 1) * per_page would overflow: 400, not a wrapped offset
+        assert!(paging(Some(i64::MAX), Some(50)).is_err());
+        assert!(paging(Some(1_000_000_000_000_000_000), Some(10)).is_err());
     }
 
     #[test]

@@ -1,3 +1,21 @@
+// Copyright (C) 2026 PDG Global Limited (Hong Kong)
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// This file is part of rCommerce.
+//
+// rCommerce is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published
+// by the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// rCommerce is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with rCommerce.  If not, see <https://www.gnu.org/licenses/>.
+
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier};
 use chrono::{Duration, Utc};
 use jsonwebtoken::{decode, encode, DecodingKey, EncodingKey, Header, Validation};
@@ -27,7 +45,7 @@ impl AuthService {
 
     /// Hash a password using Argon2id (modern standard)
     pub fn hash_password(&self, password: &str) -> Result<String> {
-        // a random salt from the operating system
+        // argon2 0.6 draws the salt itself
         argon2()
             .hash_password(password.as_bytes())
             .map(|h| h.to_string())
@@ -194,9 +212,9 @@ impl AuthService {
         role: &crate::models::CustomerRole,
         signed_in: &SignedIn,
     ) -> Result<String> {
-        let expiry_hours = self.config.security.jwt.expiry_hours as i64;
+        let expiry_minutes = self.config.security.jwt.access_lifetime_minutes() as i64;
         let expiration = Utc::now()
-            .checked_add_signed(Duration::hours(expiry_hours))
+            .checked_add_signed(Duration::minutes(expiry_minutes))
             .expect("valid timestamp")
             .timestamp();
 
@@ -224,7 +242,7 @@ impl AuthService {
 
     /// Lifetime of an access token, in seconds (the `expires_in` of auth responses)
     pub fn access_token_lifetime_secs(&self) -> i64 {
-        self.config.security.jwt.expiry_hours as i64 * 3600
+        self.config.security.jwt.access_lifetime_minutes() as i64 * 60
     }
 
     /// How long a refresh-token session lasts: 30 days with "remember me", otherwise

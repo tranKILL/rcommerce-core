@@ -1,3 +1,21 @@
+// Copyright (C) 2026 PDG Global Limited (Hong Kong)
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// This file is part of rCommerce.
+//
+// rCommerce is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published
+// by the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// rCommerce is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with rCommerce.  If not, see <https://www.gnu.org/licenses/>.
+
 //! Database migration system for R Commerce
 //!
 //! This module provides automatic database schema management:
@@ -394,6 +412,51 @@ impl Migrator {
                 "sku_lookup_indexes",
                 include_str!("../../migrations/059_sku_lookup_indexes.sql"),
             ),
+            (
+                60,
+                "pack_size",
+                include_str!("../../migrations/060_pack_size.sql"),
+            ),
+            (
+                61,
+                "reservation_fulfilled_status",
+                include_str!("../../migrations/061_reservation_fulfilled_status.sql"),
+            ),
+            (
+                62,
+                "verified_buyer_reviews",
+                include_str!("../../migrations/062_verified_buyer_reviews.sql"),
+            ),
+            (
+                63,
+                "auth_session_indexes",
+                include_str!("../../migrations/063_auth_session_indexes.sql"),
+            ),
+            (
+                64,
+                "inventory_levels_nullsafe_unique",
+                include_str!("../../migrations/064_inventory_levels_nullsafe_unique.sql"),
+            ),
+            (
+                65,
+                "enum_labels",
+                include_str!("../../migrations/065_enum_labels.sql"),
+            ),
+            (
+                66,
+                "admin_audit_log",
+                include_str!("../../migrations/066_admin_audit_log.sql"),
+            ),
+            (
+                67,
+                "admin_sessions",
+                include_str!("../../migrations/067_admin_sessions.sql"),
+            ),
+            (
+                68,
+                "admin_two_factor",
+                include_str!("../../migrations/068_admin_two_factor.sql"),
+            ),
         ];
 
         for (version, name, sql) in migrations {
@@ -641,4 +704,18 @@ pub async fn ensure_test_migrations(pool: &PgPool) -> Result<()> {
     sqlx::raw_sql(fixup).execute(pool).await?;
     done.insert(key);
     Ok(())
+}
+
+/// Called by a DB-backed test that found no usable database.
+///
+/// Locally this prints the reason and returns, so the test skips and
+/// `cargo test` passes on machines without PostgreSQL. In CI (the `CI`
+/// environment variable is set, as GitHub Actions does) a missing database
+/// would silently turn the whole suite into a no-op, so this panics instead
+/// and the test fails loudly.
+pub fn skip_db_test(reason: impl std::fmt::Display) {
+    if std::env::var_os("CI").is_some() {
+        panic!("TEST_DATABASE_URL required in CI; refusing to skip DB test: {reason}");
+    }
+    eprintln!("Skipping DB test: {reason}");
 }

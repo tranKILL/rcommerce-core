@@ -1,3 +1,21 @@
+// Copyright (C) 2026 PDG Global Limited (Hong Kong)
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// This file is part of rCommerce.
+//
+// rCommerce is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published
+// by the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// rCommerce is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with rCommerce.  If not, see <https://www.gnu.org/licenses/>.
+
 //! Isolated integration tests for the PR #12/#6 rework: client-IP resolution,
 //! rate limiting, and login throttling/enumeration resistance.
 //!
@@ -569,4 +587,67 @@ async fn ip_attempt_budget_is_enforced() {
     let (status, _, headers) = app.login(&unique_email("one-more"), "whatever").await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
     assert!(headers.get("retry-after").is_some());
+}
+
+/// The per-IP limiter used to sit outside the CORS layer, so its 429 (and
+/// a spent preflight) reached a cross-origin storefront as a CORS failure
+/// with no readable status. CORS now wraps the limiter.
+#[tokio::test]
+async fn rate_limit_refusal_carries_cors_headers() {
+    let rate = RateLimitConfig {
+        enabled: true,
+        requests_per_minute: 2,
+        ..Default::default()
+    };
+    let state = build_app_state(rate.clone(), true).await.unwrap();
+    let cors = rcommerce_core::config::CorsConfig {
+        enabled: true,
+        allowed_origins: vec!["https://store.example".to_string()],
+        ..Default::default()
+    };
+    let app = rcommerce_api::server::build_router(state, None, &cors, &rate);
+    let (addr, _h) = serve(app).await;
+    let client = client();
+    let origin = || ("origin", "https://store.example");
+
+    // Two within budget, then the refusal — all three must carry the
+    // CORS header for the allowed origin.
+    for i in 0..3 {
+        let resp = client
+            .get(format!("http://{addr}/health"))
+            .header(origin().0, origin().1)
+            .send()
+            .await
+            .unwrap();
+        let expected = if i < 2 {
+            StatusCode::OK
+        } else {
+            StatusCode::TOO_MANY_REQUESTS
+        };
+        assert_eq!(resp.status(), expected, "request {i}");
+        assert_eq!(
+            resp.headers()
+                .get("access-control-allow-origin")
+                .and_then(|v| v.to_str().ok()),
+            Some("https://store.example"),
+            "request {i} (status {expected}) must carry the CORS header"
+        );
+    }
+
+    // A preflight is answered by the CORS layer without spending limiter
+    // budget (the limiter sits inside it now).
+    let resp = client
+        .request(reqwest::Method::OPTIONS, format!("http://{addr}/health"))
+        .header("origin", "https://store.example")
+        .header("access-control-request-method", "GET")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.headers()
+            .get("access-control-allow-origin")
+            .and_then(|v| v.to_str().ok()),
+        Some("https://store.example"),
+        "preflight must be answered with CORS headers"
+    );
 }

@@ -1,3 +1,21 @@
+// Copyright (C) 2026 PDG Global Limited (Hong Kong)
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// This file is part of rCommerce.
+//
+// rCommerce is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published
+// by the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// rCommerce is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with rCommerce.  If not, see <https://www.gnu.org/licenses/>.
+
 use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
@@ -63,13 +81,14 @@ fn requested_locale(lang: Option<&str>) -> Option<String> {
 pub async fn list_products(
     State(state): State<AppState>,
     Query(params): Query<ListProductsParams>,
+    // Set by optional_auth_middleware; absent (anonymous) when a router mounts
+    // this route without it. Admins keep exact counts in the listing, like
+    // the detail view; everyone else gets the in-stock flag only.
+    auth: Option<Extension<Option<JwtAuth>>>,
 ) -> Result<Json<serde_json::Value>, Error> {
+    let is_admin = cost_price_visible(auth.and_then(|Extension(auth)| auth).as_ref());
     let sort = listing_sort(params.sort.as_deref())?;
-    if let (Some(min), Some(max)) = (params.min_price, params.max_price) {
-        if min > max {
-            return Err(Error::validation("min_price is above max_price"));
-        }
-    }
+    check_price_range(&params)?;
     let locale = requested_locale(params.lang.as_deref());
     let i18n = CatalogI18nRepository::new(state.db.pool().clone());
     let category_filter = if let Some(category_slug) = params.category.as_deref() {
@@ -104,9 +123,20 @@ pub async fn list_products(
         }
     };
 
-    let cards = ProductCards::load(&state, &product_list.products, locale.as_deref()).await;
+    let cards =
+        ProductCards::load(&state, &product_list.products, locale.as_deref(), is_admin).await;
     let products = cards.into_cards(product_list.products);
     Ok(Json(product_list_json(products, &product_list.pagination)))
+}
+
+/// A price range whose bounds are the wrong way round is refused
+fn check_price_range(params: &ListProductsParams) -> Result<(), Error> {
+    match (params.min_price, params.max_price) {
+        (Some(min), Some(max)) if min > max => {
+            Err(Error::validation("min_price is above max_price"))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// The requested page: with `?q=` alone, search hits in relevance order (in the
@@ -189,15 +219,22 @@ fn empty_product_list() -> serde_json::Value {
 }
 
 /// Card data for one page of products. First images, categories, review
-/// aggregates and bundle stock are one query each for the whole page, run
-/// concurrently (the images and categories used to cost two queries per
-/// product), as are the translations in the requested language. A failing
-/// lookup leaves its fields empty, as before.
+/// aggregates and bundle purchasability are one query each for the whole
+/// page, run concurrently (the images and categories used to cost two
+/// queries per product), as are the translations in the requested language
+/// and the retail promotions. A failing lookup leaves its fields empty.
 struct ProductCards {
     images: HashMap<Uuid, String>,
     categories: HashMap<Uuid, Vec<serde_json::Value>>,
     reviews: HashMap<Uuid, (f64, i64)>,
-    bundle_stock: HashMap<Uuid, i32>,
+    bundle_purchasable: HashMap<Uuid, bool>,
+    /// Sellable units per (product, variant) from inventory_levels — the
+    /// cart's source. Public cards expose only the in-stock flag, never a count.
+    stock: HashMap<(Uuid, Option<Uuid>), i32>,
+    /// Staff-only: exact counts in the listing (same rule as the detail view).
+    is_admin: bool,
+    /// Staff-only derived bundle counts (legacy counters, like admin detail).
+    bundle_counts: HashMap<Uuid, i32>,
     translations: HashMap<Uuid, ProductTranslation>,
     offers: HashMap<Uuid, ProductOffers>,
 }
@@ -220,32 +257,85 @@ pub(crate) async fn retail_offers(
     promotion_service::product_offers(&mut conn, &promotions, products).await
 }
 
+/// The products' translations in `locale` (none for the base text)
+async fn card_translations(
+    state: &AppState,
+    ids: &[Uuid],
+    locale: Option<&str>,
+) -> rcommerce_core::Result<HashMap<Uuid, ProductTranslation>> {
+    match locale {
+        Some(locale) => {
+            CatalogI18nRepository::new(state.db.pool().clone())
+                .product_translations(ids, locale)
+                .await
+        }
+        None => Ok(HashMap::new()),
+    }
+}
+
+/// Stock of the bundles among the products, derived from their required
+/// components; staff only (the public gets the in-stock flag)
+async fn staff_bundle_counts(
+    state: &AppState,
+    products: &[Product],
+    is_admin: bool,
+) -> rcommerce_core::Result<HashMap<Uuid, i32>> {
+    if !is_admin {
+        return Ok(HashMap::new());
+    }
+    state
+        .bundle_service
+        .available_stock_many(&bundle_ids(products))
+        .await
+}
+
+/// The bundles among the products
+fn bundle_ids(products: &[Product]) -> Vec<Uuid> {
+    products
+        .iter()
+        .filter(|p| matches!(p.product_type, rcommerce_core::models::ProductType::Bundle))
+        .map(|p| p.id)
+        .collect()
+}
+
 impl ProductCards {
-    async fn load(state: &AppState, products: &[Product], locale: Option<&str>) -> Self {
+    async fn load(
+        state: &AppState,
+        products: &[Product],
+        locale: Option<&str>,
+        is_admin: bool,
+    ) -> Self {
         let ids: Vec<Uuid> = products.iter().map(|p| p.id).collect();
         let cat_repo = PostgresCategoryRepository::new(state.db.pool().clone());
-        let i18n = CatalogI18nRepository::new(state.db.pool().clone());
-        let translations = async {
-            match locale {
-                Some(locale) => i18n.product_translations(&ids, locale).await,
-                None => Ok(HashMap::new()),
-            }
-        };
         let priced: Vec<(Uuid, rust_decimal::Decimal)> =
             products.iter().map(|p| (p.id, p.price)).collect();
-        let (images, categories, reviews, bundle_stock, translations, offers) = tokio::join!(
+        let (
+            images,
+            categories,
+            reviews,
+            bundle_purchasable,
+            stock,
+            bundle_counts,
+            translations,
+            offers,
+        ) = tokio::join!(
             state.product_service.repository.find_first_images(&ids),
             cat_repo.categories_for_products(&ids, locale),
             review_aggregates(state, &ids),
-            bundle_stock(state, products),
-            translations,
+            bundle_purchasable(state, products),
+            state.inventory_service.available_stock_many(&ids),
+            staff_bundle_counts(state, products, is_admin),
+            card_translations(state, &ids, locale),
             retail_offers(state, &priced),
         );
         Self {
             images: or_empty(images, "product images"),
             categories: category_refs(or_empty(categories, "product categories")),
             reviews: or_empty(reviews, "review aggregates"),
-            bundle_stock: or_empty(bundle_stock, "bundle stock"),
+            bundle_purchasable: or_empty(bundle_purchasable, "bundle purchasability"),
+            stock: or_empty(stock, "availability"),
+            is_admin,
+            bundle_counts: or_empty(bundle_counts, "bundle stock"),
             translations: or_empty(translations, "product translations"),
             offers: or_empty(offers, "promotions"),
         }
@@ -261,7 +351,9 @@ impl ProductCards {
         let categories = self.categories.remove(&p.id).unwrap_or_default();
         let (average_rating, review_count) = self.reviews.get(&p.id).copied().unwrap_or((0.0, 0));
         let t = self.translations.remove(&p.id);
-        serde_json::json!({
+        let in_stock =
+            product_in_stock(p.id, p.product_type, &self.bundle_purchasable, &self.stock);
+        let mut card = serde_json::json!({
             "id": p.id,
             "title": t.as_ref().map_or(&p.title, |t| &t.title),
             "slug": t.as_ref().map_or(&p.slug, |t| &t.slug),
@@ -273,29 +365,72 @@ impl ProductCards {
             "locale": t.as_ref().map(|t| &t.locale),
             "is_active": p.is_active,
             "product_type": format!("{:?}", p.product_type).to_lowercase(),
-            "inventory_quantity": self.bundle_stock.get(&p.id).copied().unwrap_or(p.inventory_quantity),
+            "in_stock": in_stock,
             "image": self.images.get(&p.id),
             "categories": categories,
             "average_rating": average_rating,
             "review_count": review_count,
             "promotion": self.offers.remove(&p.id),
             "created_at": p.created_at
-        })
+        });
+        if self.is_admin {
+            // Staff keep exact counts (same rule as cost_price / admin detail):
+            // bundles show the derived count, everything else the stored one.
+            let count = if matches!(p.product_type, rcommerce_core::models::ProductType::Bundle) {
+                self.bundle_counts
+                    .get(&p.id)
+                    .copied()
+                    .unwrap_or(p.inventory_quantity)
+            } else {
+                p.inventory_quantity
+            };
+            card["inventory_quantity"] = serde_json::json!(count);
+        }
+        card
     }
 }
 
-/// Stock of the bundles among the products, derived from their required
-/// components
-async fn bundle_stock(
+/// The public in-stock flag, from the cart's own source so it can never
+/// disagree with what the cart will allow: bundles follow their components'
+/// inventory_levels (the atomic cart gate), everything else the product's
+/// and variants' levels. Exact counts are internal and never serialized
+/// for the public.
+fn product_in_stock(
+    id: Uuid,
+    product_type: rcommerce_core::models::ProductType,
+    bundle_purchasable: &HashMap<Uuid, bool>,
+    stock: &HashMap<(Uuid, Option<Uuid>), i32>,
+) -> bool {
+    match product_type {
+        rcommerce_core::models::ProductType::Bundle => {
+            bundle_purchasable.get(&id).copied().unwrap_or(false)
+        }
+        // A variable product is purchasable when any VARIANT has stock — the
+        // cart gates each selected variant's own rows.
+        rcommerce_core::models::ProductType::Variable => {
+            stock
+                .iter()
+                .filter(|((pid, vid), _)| *pid == id && vid.is_some())
+                .map(|(_, n)| i64::from(*n))
+                .sum::<i64>()
+                > 0
+        }
+        // Everything else is added with no variant: the cart gates the
+        // no-variant rows only, so stray variant rows must not flip the flag.
+        _ => stock.get(&(id, None)).copied().unwrap_or(0) > 0,
+    }
+}
+
+/// Cart-truthful purchasability of the bundles among the products:
+/// component inventory_levels, the same gate the atomic cart mutation applies.
+async fn bundle_purchasable(
     state: &AppState,
     products: &[Product],
-) -> rcommerce_core::Result<HashMap<Uuid, i32>> {
-    let bundle_ids: Vec<Uuid> = products
-        .iter()
-        .filter(|p| matches!(p.product_type, rcommerce_core::models::ProductType::Bundle))
-        .map(|p| p.id)
-        .collect();
-    state.bundle_service.available_stock_many(&bundle_ids).await
+) -> rcommerce_core::Result<HashMap<Uuid, bool>> {
+    state
+        .bundle_service
+        .purchasable_many(&bundle_ids(products))
+        .await
 }
 
 /// Each product's categories as `{id, name, slug}` references
@@ -471,24 +606,49 @@ pub async fn get_product(
 
     let cat_repo = PostgresCategoryRepository::new(state.db.pool().clone());
     let product_ids = [p.id];
-    let (related, categories) = tokio::join!(
+    let (related, categories, stock_map) = tokio::join!(
         state.product_service.load_related(p.id),
         cat_repo.categories_for_products(&product_ids, locale.as_deref()),
+        state.inventory_service.available_stock_many(&product_ids),
     );
     let (variants, images, options) = related?;
-
-    // Bundles report stock derived from their required components
-    let inventory_quantity =
+    // Exact counts are internal (staff-only, like cost_price). The public
+    // gets an in-stock flag from the cart's own source: inventory_levels
+    // for products and variants, component levels for bundles. A failed
+    // lookup fails safe to out-of-stock, never back to the legacy counter.
+    let stock_map = stock_map.unwrap_or_else(|e| {
+        tracing::error!("Failed to load availability for product {}: {}", p.id, e);
+        HashMap::new()
+    });
+    let (inventory_quantity, in_stock) =
         if matches!(p.product_type, rcommerce_core::models::ProductType::Bundle) {
-            match state.bundle_service.available_stock(p.id).await {
+            // Staff still see today's derived count; the public flag follows
+            // the cart's component-levels gate, not the legacy counters.
+            let count = match state.bundle_service.available_stock(p.id).await {
                 Ok(stock) => stock,
                 Err(e) => {
                     tracing::error!("Failed to derive bundle stock for product {}: {}", p.id, e);
                     p.inventory_quantity
                 }
-            }
+            };
+            let purchasable = state
+                .bundle_service
+                .purchasable_many(&[p.id])
+                .await
+                .unwrap_or_else(|e| {
+                    tracing::error!(
+                        "Failed to load bundle availability for product {}: {}",
+                        p.id,
+                        e
+                    );
+                    HashMap::new()
+                });
+            (count, purchasable.get(&p.id).copied().unwrap_or(false))
         } else {
-            p.inventory_quantity
+            (
+                p.inventory_quantity,
+                product_in_stock(p.id, p.product_type, &HashMap::new(), &stock_map),
+            )
         };
     let categories: Vec<serde_json::Value> = categories
         .unwrap_or_default()
@@ -505,10 +665,8 @@ pub async fn get_product(
         .map(|t| serde_json::json!({"locale": t.locale, "slug": t.slug}))
         .collect();
 
-    let is_admin = auth.as_ref().is_some_and(|a| a.is_admin());
-    let cost_price = p.cost_price;
-    let mut body = serde_json::json!({
-    "product": {
+    let is_admin = cost_price_visible(auth.as_ref());
+    let mut product = serde_json::json!({
         "id": p.id,
         "title": t.map_or(&p.title, |t| &t.title),
         "slug": t.map_or(&p.slug, |t| &t.slug),
@@ -519,50 +677,59 @@ pub async fn get_product(
         "gtin": p.gtin,
         "price": p.price,
         "compare_at_price": p.compare_at_price,
-                "currency": p.currency,
-                "product_type": format!("{:?}", p.product_type).to_lowercase(),
-                "inventory_quantity": inventory_quantity,
-                "inventory_policy": p.inventory_policy,
-                "inventory_management": p.inventory_management,
-                "weight": p.weight,
-                "weight_unit": p.weight_unit,
-                "requires_shipping": p.requires_shipping,
-                "is_active": p.is_active,
-                "is_featured": p.is_featured,
-                "seo_title": t.map_or(p.seo_title.as_ref(), |t| t.seo_title.as_ref()),
-                "seo_description": t.map_or(p.seo_description.as_ref(), |t| t.seo_description.as_ref()),
-                "created_at": p.created_at,
-                "updated_at": p.updated_at,
-                "published_at": p.published_at,
-                "categories": categories,
-                "variants": variants.into_iter().map(|v| serde_json::json!({
-                    "id": v.id,
-                    "title": v.title,
-                    "sku": v.sku,
-                    "gtin": v.gtin,
-                    "price": v.price,
-                    "inventory_quantity": v.inventory_quantity
-                })).collect::<Vec<_>>(),
-                "images": images.into_iter().map(|i| serde_json::json!({
-                    "id": i.id,
-                    "src": i.src,
-                    "alt_text": i.alt_text
-                })).collect::<Vec<_>>(),
-                "options": options.into_iter().map(|(opt, values)| serde_json::json!({
-                    "id": opt.id,
-                    "name": opt.name,
-                    "position": opt.position,
-                    "values": values.into_iter().map(|v| serde_json::json!({
-                        "id": v.id,
-                        "variant_id": v.variant_id,
-                        "value": v.value
-                    })).collect::<Vec<_>>()
-                })).collect::<Vec<_>>()
+        "currency": p.currency,
+        "pack_size": p.pack_size,
+        "product_type": format!("{:?}", p.product_type).to_lowercase(),
+        "in_stock": in_stock,
+        "inventory_policy": p.inventory_policy,
+        "inventory_management": p.inventory_management,
+        "weight": p.weight,
+        "weight_unit": p.weight_unit,
+        "requires_shipping": p.requires_shipping,
+        "is_active": p.is_active,
+        "is_featured": p.is_featured,
+        "seo_title": t.map_or(p.seo_title.as_ref(), |t| t.seo_title.as_ref()),
+        "seo_description": t.map_or(p.seo_description.as_ref(), |t| t.seo_description.as_ref()),
+        "created_at": p.created_at,
+        "updated_at": p.updated_at,
+        "published_at": p.published_at,
+        "categories": categories,
+        "variants": variants.into_iter().map(|v| {
+            let mut j = serde_json::json!({
+                "id": v.id,
+                "title": v.title,
+                "sku": v.sku,
+                "gtin": v.gtin,
+                "price": v.price,
+                "pack_size": v.pack_size,
+                "in_stock": stock_map.get(&(p.id, Some(v.id))).copied().unwrap_or(0) > 0
+            });
+            if is_admin {
+                j["inventory_quantity"] = serde_json::json!(v.inventory_quantity);
             }
-        });
-    // What the store paid is internal: only back-office users see it
+            j
+        }).collect::<Vec<_>>(),
+        "images": images.into_iter().map(|i| serde_json::json!({
+            "id": i.id,
+            "src": i.src,
+            "alt_text": i.alt_text
+        })).collect::<Vec<_>>(),
+        "options": options.into_iter().map(|(opt, values)| serde_json::json!({
+            "id": opt.id,
+            "name": opt.name,
+            "position": opt.position,
+            "values": values.into_iter().map(|v| serde_json::json!({
+                "id": v.id,
+                "variant_id": v.variant_id,
+                "value": v.value
+            })).collect::<Vec<_>>()
+        })).collect::<Vec<_>>()
+    });
+    // What the store pays for the product is staff-only: anonymous
+    // visitors and customers never see it.
     if is_admin {
-        body["product"]["cost_price"] = serde_json::json!(cost_price);
+        product["cost_price"] = serde_json::json!(p.cost_price);
+        product["inventory_quantity"] = serde_json::json!(inventory_quantity);
     }
     let offers = retail_offers(&state, &[(p.id, p.price)])
         .await
@@ -570,8 +737,15 @@ pub async fn get_product(
             tracing::warn!("Failed to load the promotions of product {}: {}", p.id, e);
             HashMap::new()
         });
-    body["product"]["promotion"] = serde_json::json!(offers.get(&p.id));
-    Ok(Json(body))
+    product["promotion"] = serde_json::json!(offers.get(&p.id));
+    Ok(Json(serde_json::json!({ "product": product })))
+}
+
+/// What the store pays for a product (`cost_price`) is staff-only:
+/// anonymous visitors and customers never see it. Same shape as
+/// [`product_visible`].
+fn cost_price_visible(auth: Option<&JwtAuth>) -> bool {
+    auth.is_some_and(|a| a.is_admin())
 }
 
 /// Derive a short purchase-option label from a pack product's title.
@@ -628,25 +802,34 @@ pub async fn get_pack_options(
     .await?;
     packs.sort_by(|a, b| a.price.cmp(&b.price));
 
-    // Packs are bundles: report stock derived from their components
+    // Bundle packs: the flag follows the cart's component-levels gate
     let pack_ids: Vec<Uuid> = packs
         .iter()
         .filter(|p| matches!(p.product_type, rcommerce_core::models::ProductType::Bundle))
         .map(|p| p.id)
         .collect();
-    let pack_stock: HashMap<Uuid, i32> = if pack_ids.is_empty() {
+    let pack_purchasable: HashMap<Uuid, bool> = if pack_ids.is_empty() {
         HashMap::new()
     } else {
         state
             .bundle_service
-            .available_stock_many(&pack_ids)
+            .purchasable_many(&pack_ids)
             .await
             .unwrap_or_else(|e| {
-                tracing::error!("Failed to derive pack stock: {}", e);
+                tracing::error!("Failed to load pack availability: {}", e);
                 HashMap::new()
             })
     };
 
+    let pack_ids_all: Vec<Uuid> = packs.iter().map(|p| p.id).collect();
+    let stock_map = state
+        .inventory_service
+        .available_stock_many(&pack_ids_all)
+        .await
+        .unwrap_or_else(|e| {
+            tracing::error!("Failed to load pack availability: {}", e);
+            HashMap::new()
+        });
     let options: Vec<serde_json::Value> = packs
         .into_iter()
         .map(|p| {
@@ -656,7 +839,7 @@ pub async fn get_pack_options(
                 "slug": p.slug,
                 "price": p.price,
                 "currency": p.currency,
-                "inventory_quantity": pack_stock.get(&p.id).copied().unwrap_or(p.inventory_quantity),
+                "in_stock": product_in_stock(p.id, p.product_type, &pack_purchasable, &stock_map),
                 "label": pack_option_label(&p.title, &base_title),
             })
         })
@@ -665,7 +848,11 @@ pub async fn get_pack_options(
     Ok(Json(serde_json::json!({ "options": options })))
 }
 
-/// Create a new product (admins, and staff with `products:write`)
+/// Create a new product (admins, and staff with `products:write`).
+///
+/// `inventory_quantity` is written to the default location's
+/// `inventory_levels` row in the same transaction — the cart gate reads
+/// levels, not the product column. Zero stock writes no row.
 pub async fn create_product(
     State(state): State<AppState>,
     Extension(auth): Extension<JwtAuth>,
@@ -690,7 +877,14 @@ pub async fn create_product(
     ))
 }
 
-/// Update a product (admins, and staff with `products:write`)
+/// Update a product (admins, and staff with `products:write`).
+///
+/// `inventory_quantity` is the ON-HAND count at the DEFAULT location: the
+/// level row's available becomes on-hand minus the committed reservations
+/// (derived from `stock_reservations`; a drifted reserved counter is healed
+/// in the same write). Rows at other locations are managed by inventory
+/// tools and are not touched here. Below the committed claim the available
+/// goes negative — an honest oversold state the cart refuses.
 pub async fn update_product(
     State(state): State<AppState>,
     Extension(auth): Extension<JwtAuth>,
@@ -1104,6 +1298,23 @@ mod tests {
         assert!(require_product_write(&with(&["products:write"])).is_ok());
         assert!(require_product_write(&with(&["products:read", "reports:read"])).is_err());
         assert!(require_product_write(&with(&[])).is_err());
+    }
+
+    #[test]
+    fn cost_price_is_visible_to_admins_only() {
+        let customer = JwtAuth {
+            customer_id: uuid::Uuid::new_v4(),
+            email: "c@example.com".to_string(),
+            permissions: vec!["read".to_string()],
+            ..Default::default()
+        };
+        let admin = JwtAuth {
+            permissions: vec!["read".to_string(), "write".to_string(), "admin".to_string()],
+            ..customer.clone()
+        };
+        assert!(!cost_price_visible(None));
+        assert!(!cost_price_visible(Some(&customer)));
+        assert!(cost_price_visible(Some(&admin)));
     }
 
     #[test]

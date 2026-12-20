@@ -1,3 +1,21 @@
+// Copyright (C) 2026 PDG Global Limited (Hong Kong)
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// This file is part of rCommerce.
+//
+// rCommerce is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published
+// by the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// rCommerce is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with rCommerce.  If not, see <https://www.gnu.org/licenses/>.
+
 //! Order Service
 //!
 //! Manages order lifecycle with integrated tax calculation, inventory management,
@@ -16,6 +34,7 @@ use crate::order::{
     CreateOrderItem, CreateOrderRequest, Order, OrderItem, OrderStatus, PaymentStatus,
 };
 use crate::payment::PaymentGateway;
+use crate::repository::postgres::customer_repository::ADDRESS_COLUMNS;
 use crate::repository::Database;
 use crate::tax::{
     CustomerTaxInfo, TaxAddress, TaxCalculation, TaxContext, TaxService, TaxableItem,
@@ -157,7 +176,9 @@ impl OrderService {
                 .get_product_order_details(item.product_id, item.variant_id, locale.as_deref())
                 .await?;
 
-            // Reserve inventory unless explicitly skipped (e.g. bundle parent lines)
+            // Reserve inventory unless explicitly skipped (e.g. bundle parent lines).
+            // Quantity counts PACKS; inventory is in UNITS, so reserve
+            // quantity * pack_size with checked arithmetic (issue #49).
             let reservation_id = if item.skip_inventory_reservation {
                 None
             } else {
@@ -165,6 +186,10 @@ impl OrderService {
                     Some(id) => id,
                     None => self.get_default_location_id().await?,
                 };
+                let units = i64::from(item.quantity)
+                    .checked_mul(i64::from(item.pack_size))
+                    .and_then(|u| i32::try_from(u).ok())
+                    .ok_or_else(|| Error::validation("Quantity is too large"))?;
                 let reservation = self
                     .inventory_service
                     .reserve_stock(crate::inventory::StockReservation::new(
@@ -172,7 +197,7 @@ impl OrderService {
                         item.variant_id,
                         location_id,
                         None, // Will be updated after order creation
-                        item.quantity,
+                        units,
                         chrono::Utc::now() + chrono::Duration::minutes(30),
                     ))
                     .await?;
@@ -215,6 +240,7 @@ impl OrderService {
                 weight: None, // TODO: Fetch from product
                 weight_unit: None,
                 is_bundle_component: None,
+                pack_size: item.pack_size,
                 metadata: if let Some(reservation_id) = reservation_id {
                     serde_json::json!({
                         "reservation_id": reservation_id,
@@ -323,9 +349,9 @@ impl OrderService {
                     id, order_id, product_id, variant_id,
                     title, variant_title, sku,
                     quantity, price, subtotal, tax_amount, total,
-                    weight, metadata
+                    weight, metadata, pack_size
                 )
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
                 "#,
             )
             .bind(item.id)
@@ -342,6 +368,7 @@ impl OrderService {
             .bind(item.total)
             .bind(item.weight)
             .bind(&item.metadata)
+            .bind(item.pack_size)
             .execute(self.db.pool())
             .await?;
 
@@ -459,10 +486,12 @@ impl OrderService {
         request: &CreateOrderRequest,
     ) -> Result<Address> {
         if let Some(address_id) = request.shipping_address_id {
-            let address = sqlx::query_as::<_, Address>("SELECT * FROM addresses WHERE id = $1")
-                .bind(address_id)
-                .fetch_optional(self.db.pool())
-                .await?;
+            let address = sqlx::query_as::<_, Address>(sqlx::AssertSqlSafe(format!(
+                "SELECT {ADDRESS_COLUMNS} FROM addresses WHERE id = $1"
+            )))
+            .bind(address_id)
+            .fetch_optional(self.db.pool())
+            .await?;
 
             if let Some(addr) = address {
                 return Ok(addr);
@@ -479,10 +508,12 @@ impl OrderService {
         request: &CreateOrderRequest,
     ) -> Result<Option<Address>> {
         if let Some(address_id) = request.billing_address_id {
-            let address = sqlx::query_as::<_, Address>("SELECT * FROM addresses WHERE id = $1")
-                .bind(address_id)
-                .fetch_optional(self.db.pool())
-                .await?;
+            let address = sqlx::query_as::<_, Address>(sqlx::AssertSqlSafe(format!(
+                "SELECT {ADDRESS_COLUMNS} FROM addresses WHERE id = $1"
+            )))
+            .bind(address_id)
+            .fetch_optional(self.db.pool())
+            .await?;
 
             return Ok(address);
         }
@@ -541,40 +572,31 @@ impl OrderService {
 
     /// List orders with filtering
     pub async fn list_orders(&self, filter: super::OrderFilter) -> Result<Vec<Order>> {
-        let mut query = String::from("SELECT * FROM orders WHERE 1=1");
-        let mut param_count = 0;
-
-        // Track which parameters we need to bind
-        let has_customer = filter.customer_id.is_some();
-        let has_status = filter.status.is_some();
-
-        if has_customer {
-            param_count += 1;
-            query.push_str(&format!(" AND customer_id = ${}", param_count));
-        }
-
-        if has_status {
-            param_count += 1;
-            query.push_str(&format!(" AND status = ${}", param_count));
-        }
-
-        query.push_str(" ORDER BY created_at DESC");
-
-        // Build query with explicit binds
-        let mut query_builder = sqlx::query_as::<_, Order>(sqlx::AssertSqlSafe(query));
-
-        if let Some(customer_id) = filter.customer_id {
-            query_builder = query_builder.bind(customer_id);
-        }
-        if let Some(status) = filter.status {
-            // Use the database enum label; the lifecycle enum's Debug spelling
-            // ("canceled") does not match the Postgres value ("cancelled").
-            query_builder = query_builder.bind(status_db_label(status));
-        }
-
-        let orders = query_builder.fetch_all(self.db.pool()).await?;
-
-        Ok(orders)
+        // Delegate to the repository: the hand-rolled query here used to
+        // honour only customer_id and status, silently dropping
+        // payment_status, fulfillment_status, the date range and
+        // order_number (#132, sibling of #104). The repository's filter
+        // plan is shared with count_orders and pinned against a real
+        // database in tests/order_filter_count.rs.
+        //
+        // Field mapping: created_after/before -> date_from/to.
+        // order_number goes through the repository's `search`
+        // (case-insensitive substring on order_number OR customer_email):
+        // a substring rather than exact match, chosen so partial order
+        // numbers work the way the admin UI's search box does.
+        let repo = crate::repository::order_repository::PostgresOrderRepository::new(
+            self.db.pool().clone(),
+        );
+        let repo_filter = crate::repository::order_repository::OrderFilter {
+            customer_id: filter.customer_id,
+            status: filter.status,
+            payment_status: filter.payment_status,
+            fulfillment_status: filter.fulfillment_status,
+            date_from: filter.created_after,
+            date_to: filter.created_before,
+            search: filter.order_number,
+        };
+        crate::repository::order_repository::OrderRepository::list_orders(&repo, &repo_filter).await
     }
 
     /// Update order status
@@ -590,7 +612,7 @@ impl OrderService {
             .ok_or_else(|| Error::not_found("Order not found"))?;
 
         // Validate transition
-        if !self.is_valid_status_transition(order.order.status, new_status) {
+        if !Self::is_valid_status_transition(order.order.status, new_status) {
             return Err(Error::validation(format!(
                 "Invalid status transition from {:?} to {:?}",
                 order.order.status, new_status
@@ -601,7 +623,7 @@ impl OrderService {
         let updated_order = sqlx::query_as::<_, Order>(
             "UPDATE orders SET status = $1::order_status, updated_at = NOW() WHERE id = $2 RETURNING *",
         )
-        .bind(status_db_label(new_status))
+        .bind(new_status)
         .bind(order_id)
         .fetch_one(self.db.pool())
         .await?;
@@ -645,7 +667,7 @@ impl OrderService {
         };
 
         sqlx::query("UPDATE orders SET payment_status = $1, updated_at = NOW() WHERE id = $2")
-            .bind(format!("{:?}", new_payment_status).to_lowercase())
+            .bind(new_payment_status)
             .bind(order_id)
             .execute(self.db.pool())
             .await?;
@@ -872,6 +894,18 @@ impl OrderService {
     /// may need), and not a row lock, since the cancellation itself updates the
     /// order through the pool.
     pub async fn cancel_order(&self, order_id: Uuid, reason: String) -> Result<Order> {
+        self.cancel_order_with_outcome(order_id, reason)
+            .await
+            .map(|outcome| outcome.order)
+    }
+
+    /// [`cancel_order`](Self::cancel_order), also reporting the refund (or
+    /// void) the cancellation issued, if any, so callers can say money moved
+    pub async fn cancel_order_with_outcome(
+        &self,
+        order_id: Uuid,
+        reason: String,
+    ) -> Result<CancelOutcome> {
         let mut guard = self.db.pool().begin().await?;
         let acquired: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtext($1))")
             .bind(format!("rcommerce:cancel_order:{}", order_id))
@@ -889,7 +923,7 @@ impl OrderService {
     }
 
     /// The cancellation itself; callers hold the order's cancel lock
-    async fn cancel_order_locked(&self, order_id: Uuid, reason: String) -> Result<Order> {
+    async fn cancel_order_locked(&self, order_id: Uuid, reason: String) -> Result<CancelOutcome> {
         // Get order
         let order = self
             .get_order(order_id)
@@ -914,14 +948,49 @@ impl OrderService {
             .await?;
 
         // Process refund if payment was captured
+        let mut refund = None;
         if order.order.payment_status == PaymentStatus::Paid {
-            self.process_refund(order_id, None, reason.clone()).await?;
+            // Refund what is left through the same locked path the refund
+            // routes use: the remainder is read under the payment's FOR
+            // UPDATE lock, so a cancel cannot race a refund into asking the
+            // gateway twice for the same money.
+            match self
+                .process_refund_locked(order_id, None, reason.clone())
+                .await?
+            {
+                RefundLockedOutcome::Refunded {
+                    refund: r,
+                    fully_refunded: true,
+                } => {
+                    refund = Some(r);
+                    // The payment row already reads refunded; the order's
+                    // label must follow. Targeted update only: status,
+                    // stock and the restock walk belong to the cancel flow.
+                    sqlx::query(
+                        "UPDATE orders SET payment_status = 'refunded', updated_at = NOW() WHERE id = $1",
+                    )
+                    .bind(order_id)
+                    .execute(self.db.pool())
+                    .await?;
+                }
+                RefundLockedOutcome::Refunded {
+                    refund: r,
+                    fully_refunded: false,
+                } => refund = Some(r),
+                RefundLockedOutcome::NothingLeft => info!(
+                    "Order {} already fully refunded; cancel issues no refund",
+                    order_id
+                ),
+            }
         } else if order.order.payment_status == PaymentStatus::Authorized {
             // Attempt to void/cancel the authorized (uncaptured) payment via the
             // gateway. The legacy gateway trait has no dedicated void operation, so
             // a refund request is used; a failure here must not block cancellation.
             match self.process_refund(order_id, None, reason.clone()).await {
-                Ok(_) => info!("Voided authorized payment for canceled order {}", order_id),
+                Ok(voided) => {
+                    info!("Voided authorized payment for canceled order {}", order_id);
+                    refund = Some(voided);
+                }
                 Err(e) => warn!(
                     "Failed to void authorized payment for order {}: {}",
                     order_id, e
@@ -934,7 +1003,10 @@ impl OrderService {
             .update_order_status(order_id, OrderStatus::Canceled)
             .await?;
 
-        Ok(canceled_order)
+        Ok(CancelOutcome {
+            order: canceled_order,
+            refund,
+        })
     }
 
     /// Refund a paid (or authorized) order through the payment gateway.
@@ -945,13 +1017,26 @@ impl OrderService {
         amount: Option<Decimal>,
         reason: String,
     ) -> Result<Order> {
+        self.refund_order_with_outcome(order_id, amount, reason)
+            .await
+            .map(RefundOutcome::into_order)
+    }
+
+    /// [`refund_order`](Self::refund_order), also reporting whether this call
+    /// issued a refund or found the order already refunded (no gateway call)
+    pub async fn refund_order_with_outcome(
+        &self,
+        order_id: Uuid,
+        amount: Option<Decimal>,
+        reason: String,
+    ) -> Result<RefundOutcome> {
         let detail = self
             .get_order(order_id)
             .await?
             .ok_or_else(|| Error::not_found("Order not found"))?;
 
         if detail.order.payment_status == PaymentStatus::Refunded {
-            return Ok(detail.order);
+            return Ok(RefundOutcome::AlreadyRefunded(detail.order));
         }
         let payment_already_refunded = sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS (SELECT 1 FROM payments WHERE order_id = $1 AND status = 'refunded')",
@@ -964,7 +1049,7 @@ impl OrderService {
             return self
                 .get_order(order_id)
                 .await?
-                .map(|detail| detail.order)
+                .map(|detail| RefundOutcome::AlreadyRefunded(detail.order))
                 .ok_or_else(|| Error::not_found("Order not found"));
         }
 
@@ -978,9 +1063,17 @@ impl OrderService {
             }
         }
 
-        let refund = self
-            .process_refund(order_id, amount, reason.clone())
-            .await?;
+        // The remainder check, the gateway call and the refund record run
+        // under one FOR UPDATE lock; see process_refund_locked.
+        let refund = match self
+            .process_refund_locked(order_id, amount, reason.clone())
+            .await?
+        {
+            RefundLockedOutcome::Refunded { refund, .. } => refund,
+            RefundLockedOutcome::NothingLeft => {
+                return Err(Error::validation("Nothing left to refund"));
+            }
+        };
         let fully_refunded = self.reconcile_order_refund(order_id).await?;
         let refunded_order = self
             .get_order(order_id)
@@ -994,11 +1087,14 @@ impl OrderService {
         );
         if fully_refunded {
             self.event_dispatcher
-                .order_refunded(&refunded_order, refund.id, refund.amount, reason)
+                .order_refunded(&refunded_order, refund.id.clone(), refund.amount, reason)
                 .await?;
         }
 
-        Ok(refunded_order)
+        Ok(RefundOutcome::Refunded {
+            order: refunded_order,
+            refund,
+        })
     }
 
     pub async fn reconcile_order_refund(&self, order_id: Uuid) -> Result<bool> {
@@ -1034,49 +1130,213 @@ impl OrderService {
         .fetch_optional(&mut *transaction)
         .await?;
         if claimed.is_none() {
+            // Already refunded: nothing to do. Cancelled: the walk must stay
+            // out (cancel owns status and stock), but the label still catches
+            // up — a refund pending at cancel that settles now lands here.
+            sqlx::query(
+                "UPDATE orders SET payment_status = 'refunded', updated_at = NOW()                  WHERE id = $1 AND status = 'cancelled' AND payment_status <> 'refunded'",
+            )
+            .bind(order_id)
+            .execute(self.db.pool())
+            .await?;
             return Ok(false);
         }
 
-        for item in items {
-            let product_type: String =
-                sqlx::query_scalar("SELECT product_type::text FROM products WHERE id = $1")
-                    .bind(item.product_id)
-                    .fetch_one(&mut *transaction)
-                    .await?;
-            if product_type == "bundle" {
-                continue;
-            }
-            sqlx::query(
-                "UPDATE products SET inventory_quantity = inventory_quantity + $1, updated_at = NOW() WHERE id = $2",
+        // Release every committed OR ACTIVE reservation for the order once,
+        // each with its own quantity (an order can have several lines for the
+        // same product and variant). ACTIVE holds are released too (#128): the
+        // walk only runs for a fully-refunded order, so a remaining hold must
+        // not survive the refund — and releasing it under the walk's row lock
+        // closes the commit-during-refund race (a commit racing the refund
+        // either precedes the snapshot, so the release restocks it, or follows
+        // the flip to released, so commit's status='active' guard no-ops).
+        // The products bump and the stock movement are recorded HERE, per
+        // released reservation, so they stay consistent with the levels
+        // restock even when two lines share a product and only one carries a
+        // reservation. Track which product/variant keys have any reservation row.
+        let order_reservations = sqlx::query_as::<_, crate::inventory::StockReservation>(
+            "SELECT * FROM stock_reservations WHERE order_id = $1 ORDER BY product_id, variant_id, location_id, id",
+        )
+        .bind(order_id)
+        .fetch_all(&mut *transaction)
+        .await?;
+        // #124: lock every product this refund will touch BEFORE any
+        // reservation/level write, in sorted order so two refunds sharing
+        // products cannot deadlock each other. The refund then takes
+        // product→(reservation→)level like every other writer; without this
+        // the restock took level→product and could deadlock an admin stock
+        // edit or an import holding the product lock. A product deleted
+        // mid-refund (permanent DELETE) has no row to lock: skip it, matching
+        // the per-item product_type lookups below (its level and reservation
+        // rows cascade-deleted with it).
+        let mut lock_ids: Vec<Uuid> = items
+            .iter()
+            .map(|i| i.product_id)
+            .chain(order_reservations.iter().map(|r| r.product_id))
+            .collect();
+        lock_ids.sort_unstable();
+        lock_ids.dedup();
+        for product_id in lock_ids {
+            sqlx::query("SELECT id FROM products WHERE id = $1 FOR NO KEY UPDATE")
+                .bind(product_id)
+                .fetch_optional(&mut *transaction)
+                .await?;
+        }
+        let mut reserved_keys = std::collections::HashSet::new();
+        for res in &order_reservations {
+            reserved_keys.insert((res.product_id, res.variant_id));
+        }
+
+        // ONE sorted pass over every level key this refund writes (#124
+        // review): reservation releases and legacy-fallback restocks used to
+        // run as two separate loops, so a refund with a reservation on one
+        // product and a legacy line on another took level rows in two phases
+        // and could still oppose a fulfilment's single sorted pass (40P01).
+        // Sort both action kinds by the level key — product, variant (NULLs
+        // last, matching the reservation SELECTs' ORDER BY), location — so
+        // every level lock this transaction takes follows one global order.
+        enum RestockAction {
+            Release(crate::inventory::StockReservation),
+            Legacy(crate::order::OrderItem),
+        }
+        // Level-key grouping key: product, variant (NULLs last, matching the
+        // reservation SELECTs' ORDER BY), location — the first four components
+        // of the sort key below.
+        fn group_key(
+            product_id: Uuid,
+            variant_id: Option<Uuid>,
+            location_id: Uuid,
+        ) -> (Uuid, bool, Uuid, Uuid) {
+            (
+                product_id,
+                variant_id.is_none(),
+                variant_id.unwrap_or_default(),
+                location_id,
             )
-            .bind(item.quantity)
-            .bind(item.product_id)
-            .execute(&mut *transaction)
-            .await?;
-            let updated = sqlx::query(
-                "UPDATE inventory_levels SET available_quantity = available_quantity + $3, updated_at = NOW() \
-                 WHERE product_id = $1 AND location_id = $2 AND variant_id IS NOT DISTINCT FROM $4",
-            )
-            .bind(item.product_id)
-            .bind(location_id)
-            .bind(item.quantity)
-            .bind(item.variant_id)
-            .execute(&mut *transaction)
-            .await?;
-            if updated.rows_affected() == 0 {
-                sqlx::query(
-                    "INSERT INTO inventory_levels (id, product_id, variant_id, location_id, available_quantity, incoming_quantity) \
-                     VALUES ($1, $2, $3, $4, $5, 0)",
+        }
+        let mut actions: Vec<RestockAction> = order_reservations
+            .into_iter()
+            .filter(|r| {
+                matches!(
+                    r.status,
+                    crate::inventory::ReservationStatus::Committed
+                        | crate::inventory::ReservationStatus::Active
                 )
-                .bind(Uuid::new_v4())
-                .bind(item.product_id)
-                .bind(item.variant_id)
-                .bind(location_id)
-                .bind(item.quantity)
-                .execute(&mut *transaction)
+            })
+            .map(RestockAction::Release)
+            .chain(items.into_iter().map(RestockAction::Legacy))
+            .collect();
+        actions.sort_unstable_by_key(|a| match a {
+            RestockAction::Release(r) => (
+                group_key(r.product_id, r.variant_id, r.location_id),
+                0u8,
+                r.id,
+            ),
+            RestockAction::Legacy(i) => (
+                group_key(i.product_id, i.variant_id, location_id),
+                1u8,
+                i.id,
+            ),
+        });
+        // #128 review: lock each level-key group's reservation rows (id order)
+        // BEFORE the group's first level write. The walk holds its level locks
+        // to the end of the transaction, so acquiring a later reservation row
+        // while holding an earlier restock's level row cycles with a commit or
+        // expiry release that holds that reservation and wants the level
+        // (refund holds L from R1's restock and waits for R2; commit holds R2
+        // and waits for L -> 40P01). Pre-locking the group makes those writers
+        // queue on a reservation row before holding anything the walk wants.
+        // The rows stay locked for the per-item re-reads below (same
+        // transaction), so no status can change between pre-lock and release.
+        let action_key = |a: &RestockAction| match a {
+            RestockAction::Release(r) => group_key(r.product_id, r.variant_id, r.location_id),
+            RestockAction::Legacy(i) => group_key(i.product_id, i.variant_id, location_id),
+        };
+        let mut prelocks: Vec<Option<Vec<Uuid>>> = vec![None; actions.len()];
+        let mut g = 0;
+        while g < actions.len() {
+            let key = action_key(&actions[g]);
+            let mut ids = Vec::new();
+            let mut h = g;
+            while h < actions.len() && action_key(&actions[h]) == key {
+                if let RestockAction::Release(r) = &actions[h] {
+                    ids.push(r.id);
+                }
+                h += 1;
+            }
+            if !ids.is_empty() {
+                prelocks[g] = Some(ids);
+            }
+            g = h;
+        }
+        for (idx, action) in actions.into_iter().enumerate() {
+            if let Some(ids) = &prelocks[idx] {
+                sqlx::query(
+                    "SELECT id FROM stock_reservations WHERE id = ANY($1) ORDER BY id FOR UPDATE",
+                )
+                .bind(ids)
+                .fetch_all(&mut *transaction)
                 .await?;
             }
-            sqlx::query(
+            let res = match action {
+                RestockAction::Release(res) => res,
+                RestockAction::Legacy(item) => {
+                    // order_items.product_id is ON DELETE SET NULL: a deleted product
+                    // leaves NULL here. Skip the item instead of failing the refund.
+                    let product_type: Option<String> =
+                        sqlx::query_scalar("SELECT product_type::text FROM products WHERE id = $1")
+                            .bind(item.product_id)
+                            .fetch_optional(&mut *transaction)
+                            .await?;
+                    let Some(product_type) = product_type else {
+                        continue;
+                    };
+                    if product_type == "bundle" {
+                        continue;
+                    }
+                    // Restock from the order item's pack_size SNAPSHOT, not current
+                    // product values: editing the pack size after the order must not
+                    // change how many units a refund returns (issue #49).
+                    let units = i64::from(item.quantity)
+                        .checked_mul(i64::from(item.pack_size))
+                        .and_then(|u| i32::try_from(u).ok())
+                        .ok_or_else(|| Error::validation("Refund quantity is too large"))?;
+
+                    // LEGACY FALLBACK — remove in the single-source step: only an item
+                    // with no reservation row in ANY status (legacy/admin-created orders)
+                    // restocks here. Reservation-backed items were handled in the release
+                    // arm; an already released/fulfilled claim restocks nothing, so
+                    // a refund after a cancel or fulfillment cannot restock twice.
+                    let key = (item.product_id, item.variant_id);
+                    if reserved_keys.contains(&key) {
+                        continue;
+                    }
+                    // One upsert: the NULL-safe unique index (migration 028) turns a
+                    // concurrent first restock into an add on the existing row instead
+                    // of a second level row. The conflict target must match the index
+                    // expression exactly.
+                    sqlx::query(
+                "INSERT INTO inventory_levels (id, product_id, variant_id, location_id, available_quantity, incoming_quantity) \
+                 VALUES ($1, $2, $3, $4, $5, 0) \
+                 ON CONFLICT (product_id, COALESCE(variant_id, '00000000-0000-0000-0000-000000000000'), location_id) \
+                 DO UPDATE SET available_quantity = inventory_levels.available_quantity + EXCLUDED.available_quantity, \
+                               updated_at = NOW()",
+            )
+            .bind(Uuid::new_v4())
+            .bind(item.product_id)
+            .bind(item.variant_id)
+            .bind(location_id)
+            .bind(units)
+            .execute(&mut *transaction)
+            .await?;
+                    sqlx::query(
+                "UPDATE products SET inventory_quantity = inventory_quantity + $1, updated_at = NOW() WHERE id = $2",
+            )
+            .bind(units)
+            .bind(item.product_id)
+            .execute(&mut *transaction)
+            .await?;
+                    sqlx::query(
                 "INSERT INTO stock_movements (id, product_id, variant_id, location_id, quantity, movement_type, reference) \
                  VALUES ($1, $2, $3, $4, $5, 'in', 'order_refund')",
             )
@@ -1084,10 +1344,55 @@ impl OrderService {
             .bind(item.product_id)
             .bind(item.variant_id)
             .bind(location_id)
-            .bind(item.quantity)
+            .bind(units)
+            .execute(&mut *transaction)
+            .await?;
+                    continue;
+                }
+            };
+            let released = self
+                .inventory_service
+                .release_reservation_on(res.id, res.quantity, &mut transaction)
+                .await?;
+            // Mirror exactly the units the release moved under its row lock
+            // (the requested quantity clamped to the claim's remainder), not
+            // the snapshot read before the lock.
+            if released.units_moved == 0 {
+                continue;
+            }
+            // The product may have been deleted (permanent DELETE): skip the
+            // products bump and movement rather than failing the whole refund.
+            let product_type: Option<String> =
+                sqlx::query_scalar("SELECT product_type::text FROM products WHERE id = $1")
+                    .bind(res.product_id)
+                    .fetch_optional(&mut *transaction)
+                    .await?;
+            let Some(product_type) = product_type else {
+                continue;
+            };
+            if product_type == "bundle" {
+                continue;
+            }
+            sqlx::query(
+                "UPDATE products SET inventory_quantity = inventory_quantity + $1, updated_at = NOW() WHERE id = $2",
+            )
+            .bind(released.units_moved)
+            .bind(res.product_id)
+            .execute(&mut *transaction)
+            .await?;
+            sqlx::query(
+                "INSERT INTO stock_movements (id, product_id, variant_id, location_id, quantity, movement_type, reference) \
+                 VALUES ($1, $2, $3, $4, $5, 'in', 'order_refund')",
+            )
+            .bind(Uuid::new_v4())
+            .bind(res.product_id)
+            .bind(res.variant_id)
+            .bind(res.location_id)
+            .bind(released.units_moved)
             .execute(&mut *transaction)
             .await?;
         }
+
         transaction.commit().await?;
         Ok(true)
     }
@@ -1126,6 +1431,11 @@ impl OrderService {
             .bind(order_id)
             .execute(self.db.pool())
             .await?;
+
+        // Fulfillment ends the committed reservations' claim on stock: the
+        // goods leave, so reserved_quantity drops (available unchanged) and
+        // the reservations become 'fulfilled'.
+        self.fulfill_inventory_reservations(order_id).await?;
 
         // Dispatch fulfillment created event
         self.event_dispatcher
@@ -1277,7 +1587,7 @@ impl OrderService {
         Ok(())
     }
 
-    fn is_valid_status_transition(&self, from: OrderStatus, to: OrderStatus) -> bool {
+    fn is_valid_status_transition(from: OrderStatus, to: OrderStatus) -> bool {
         use OrderStatus::*;
 
         match (from, to) {
@@ -1287,6 +1597,14 @@ impl OrderService {
             (Confirmed, Processing) => true,
             // Can go from processing to shipped (sent to customer)
             (Processing, Shipped) => true,
+            // Processing can be put on hold and resumed — the lifecycle
+            // table (lifecycle::can_transition_to) and the admin dropdown
+            // both allow it; this table used to lack any path into
+            // OnHold, so the admin action always failed validation
+            // (#143). OnHold -> Canceled is covered by the wildcard
+            // below, as in the lifecycle table.
+            (Processing, OnHold) => true,
+            (OnHold, Processing) => true,
             // Can go from shipped to delivered (customer received)
             (Shipped, Delivered) => true,
             // Can go from delivered to completed (all done)
@@ -1344,7 +1662,7 @@ impl OrderService {
 
     async fn commit_inventory_reservations(&self, order_id: Uuid) -> Result<()> {
         let reservations = sqlx::query_as::<_, crate::inventory::StockReservation>(
-            "SELECT * FROM stock_reservations WHERE order_id = $1 AND status = 'active'",
+            "SELECT * FROM stock_reservations WHERE order_id = $1 AND status = 'active' ORDER BY product_id, variant_id, location_id, id",
         )
         .bind(order_id)
         .fetch_all(self.db.pool())
@@ -1361,7 +1679,7 @@ impl OrderService {
 
     async fn release_inventory_reservations(&self, order_id: Uuid) -> Result<()> {
         let reservations = sqlx::query_as::<_, crate::inventory::StockReservation>(
-            "SELECT * FROM stock_reservations WHERE order_id = $1 AND status IN ('active', 'committed')"
+            "SELECT * FROM stock_reservations WHERE order_id = $1 AND status IN ('active', 'committed') ORDER BY product_id, variant_id, location_id, id"
         )
         .bind(order_id)
         .fetch_all(self.db.pool())
@@ -1369,11 +1687,172 @@ impl OrderService {
 
         for reservation in reservations {
             self.inventory_service
-                .release_reservation(reservation.id)
+                .release_reservation(reservation.id, reservation.quantity)
                 .await?;
         }
 
         Ok(())
+    }
+
+    /// End the committed reservations' claim on stock when the order is
+    /// fulfilled: reserved_quantity drops by the fulfilled units (available
+    /// unchanged) and the reservations become 'fulfilled'.
+    async fn fulfill_inventory_reservations(&self, order_id: Uuid) -> Result<()> {
+        let reservations = sqlx::query_as::<_, crate::inventory::StockReservation>(
+            "SELECT * FROM stock_reservations WHERE order_id = $1 AND status = 'committed' ORDER BY product_id, variant_id, location_id, id",
+        )
+        .bind(order_id)
+        .fetch_all(self.db.pool())
+        .await?;
+
+        for reservation in reservations {
+            self.inventory_service
+                .fulfill_reservation(reservation.id, reservation.quantity)
+                .await?;
+        }
+
+        Ok(())
+    }
+
+    /// Issue a refund against an order's latest refundable payment under
+    /// that payment's FOR UPDATE lock: the remainder check, the gateway
+    /// call and the refund record happen in one transaction, so concurrent
+    /// refunders (either refund route, or a cancel) cannot both pass the
+    /// check and both reach the gateway. `amount` None means "everything
+    /// left". Shared by the order-refund route and order cancellation.
+    async fn process_refund_locked(
+        &self,
+        order_id: Uuid,
+        amount: Option<Decimal>,
+        reason: String,
+    ) -> Result<RefundLockedOutcome> {
+        // The remainder check, the gateway call and the refund record run
+        // inside ONE transaction that holds a FOR UPDATE lock on the
+        // payment row: two concurrent refunds cannot both pass the check
+        // and both reach the gateway (up to twice the payment before this).
+        // The row lock also serialises against the webhook's
+        // reconcile_refund, which locks the same row. Never ask the gateway
+        // for more than is left: a lenient gateway would let real money
+        // out, and the audit row and refund e-mail are written from what
+        // was asked. An unbounded ("full") refund means everything left,
+        // mirroring the cancel path.
+        let mut tx = self.db.pool().begin().await?;
+        let payment = sqlx::query_as::<_, RefundablePaymentRow>(
+            r#"
+            SELECT id, gateway, gateway_payment_id, currency::text AS currency_text
+            FROM payments
+            WHERE order_id = $1
+              AND gateway_payment_id IS NOT NULL
+              AND status IN ('paid', 'authorized')
+            ORDER BY created_at DESC
+            LIMIT 1
+            FOR UPDATE
+            "#,
+        )
+        .bind(order_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| Error::validation("No refundable payment found for order"))?;
+
+        if let Some(a) = amount {
+            if a <= Decimal::ZERO {
+                return Err(Error::validation("Refund amount must be positive"));
+            }
+        }
+        let remaining =
+            crate::payment::refundable_remainder_for_payment(&mut *tx, payment.id).await?;
+        let amount = match (remaining, amount) {
+            (Some(remaining), Some(a)) if a > remaining => {
+                return Err(Error::validation(
+                    "Refund amount exceeds the refundable remainder",
+                ));
+            }
+            (Some(_), Some(a)) => a,
+            (Some(remaining), None) if remaining <= Decimal::ZERO => {
+                return Ok(RefundLockedOutcome::NothingLeft);
+            }
+            (Some(remaining), None) => remaining,
+            // Unreachable: the FOR UPDATE select above found the payment.
+            (None, _) => return Err(Error::validation("No refundable payment found for order")),
+        };
+
+        let gateway_payment_id = payment.gateway_payment_id.clone();
+        info!(
+            "Refunding payment {} (gateway: {}) for order {}: {}",
+            gateway_payment_id, payment.gateway, order_id, reason
+        );
+        let refund = if let Some(resolve) = &self.payment_gateway_resolver {
+            let gateway = resolve(&payment.gateway).ok_or_else(|| {
+                Error::payment_error(format!(
+                    "Stored payment gateway '{}' is not configured",
+                    payment.gateway
+                ))
+            })?;
+            gateway
+                .refund_payment(&gateway_payment_id, Some(amount), &reason)
+                .await?
+        } else {
+            self.payment_gateway
+                .refund_payment(&gateway_payment_id, Some(amount), &reason)
+                .await?
+        };
+
+        // Record the refund; skip if a row with the same gateway refund id
+        // exists (e.g. a webhook raced us to it).
+        let refund_status = match refund.status {
+            crate::payment::RefundStatus::Succeeded => "refunded",
+            crate::payment::RefundStatus::Failed => "failed",
+            _ => "pending",
+        };
+        let settled_at = match refund.status {
+            crate::payment::RefundStatus::Succeeded => Some(refund.created_at),
+            _ => None,
+        };
+        sqlx::query(
+            r#"
+            INSERT INTO refunds (id, payment_id, order_id, amount, currency, reason, status,
+                                 gateway_refund_id, settled_at, created_at, updated_at)
+            SELECT $1, $2, $3, $4, UPPER($5)::currency, $6, $7::payment_status, $8, $9, NOW(), NOW()
+            WHERE NOT EXISTS (SELECT 1 FROM refunds WHERE gateway_refund_id = $8)
+            "#,
+        )
+        .bind(Uuid::new_v4())
+        .bind(payment.id)
+        .bind(order_id)
+        .bind(refund.amount)
+        .bind(&refund.currency)
+        .bind(&reason)
+        .bind(refund_status)
+        .bind(&refund.id)
+        .bind(settled_at)
+        .execute(&mut *tx)
+        .await?;
+
+        let settled: Decimal = sqlx::query_scalar(
+            "SELECT COALESCE(SUM(amount), 0) FROM refunds WHERE payment_id = $1 AND status = 'refunded'",
+        )
+        .bind(payment.id)
+        .fetch_one(&mut *tx)
+        .await?;
+        let payment_amount: Decimal =
+            sqlx::query_scalar("SELECT amount FROM payments WHERE id = $1")
+                .bind(payment.id)
+                .fetch_one(&mut *tx)
+                .await?;
+        let fully_refunded = settled >= payment_amount;
+        if fully_refunded {
+            sqlx::query(
+                "UPDATE payments SET status = 'refunded', updated_at = NOW() WHERE id = $1",
+            )
+            .bind(payment.id)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(RefundLockedOutcome::Refunded {
+            refund,
+            fully_refunded,
+        })
     }
 
     /// Refund (or void) the most recent paid/authorized payment recorded for an
@@ -1482,6 +1961,51 @@ impl OrderService {
     }
 }
 
+/// What [`OrderService::process_refund_locked`] did.
+#[derive(Debug)]
+enum RefundLockedOutcome {
+    /// The gateway refund went through and is recorded; `fully_refunded` is
+    /// the helper's own settled-vs-amount test, so callers need not recompute
+    Refunded {
+        refund: crate::payment::Refund,
+        fully_refunded: bool,
+    },
+    /// Refunded + pending refunds already cover the payment; nothing was asked
+    NothingLeft,
+}
+
+/// What [`OrderService::cancel_order_with_outcome`] did
+#[derive(Debug, Clone)]
+pub struct CancelOutcome {
+    /// The order after cancellation
+    pub order: Order,
+    /// Refund (paid orders) or void (authorized orders) issued through the
+    /// gateway by this cancellation; None when no money moved
+    pub refund: Option<crate::payment::Refund>,
+}
+
+/// What [`OrderService::refund_order_with_outcome`] did
+#[derive(Debug, Clone)]
+pub enum RefundOutcome {
+    /// This call issued a refund through the gateway
+    Refunded {
+        order: Order,
+        refund: crate::payment::Refund,
+    },
+    /// The order or its payment was already refunded; no gateway call was
+    /// made (the order status may have been reconciled)
+    AlreadyRefunded(Order),
+}
+
+impl RefundOutcome {
+    /// The order after the call
+    pub fn into_order(self) -> Order {
+        match self {
+            RefundOutcome::Refunded { order, .. } | RefundOutcome::AlreadyRefunded(order) => order,
+        }
+    }
+}
+
 /// Payment row eligible for refund via the order refund path.
 #[derive(Debug, sqlx::FromRow)]
 struct RefundablePaymentRow {
@@ -1489,27 +2013,6 @@ struct RefundablePaymentRow {
     gateway: String,
     gateway_payment_id: String,
     currency_text: String,
-}
-
-/// Map a lifecycle order status to its database enum label.
-///
-/// The lifecycle enum uses American spelling (`Canceled`) while the Postgres
-/// `order_status` enum uses British spelling (`cancelled`); always persist the
-/// database label.
-fn status_db_label(status: OrderStatus) -> &'static str {
-    use OrderStatus::*;
-
-    match status {
-        Pending => "pending",
-        Confirmed => "confirmed",
-        Processing => "processing",
-        OnHold => "on_hold",
-        Shipped => "shipped",
-        Delivered => "delivered",
-        Completed => "completed",
-        Canceled => "cancelled",
-        Refunded => "refunded",
-    }
 }
 
 #[async_trait::async_trait]
@@ -1584,6 +2087,20 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn test_service_transition_table_on_hold() {
+        // #143: the service table must agree with the lifecycle table on
+        // the OnHold paths or the admin's on_hold action always fails
+        // validation.
+        use OrderStatus::*;
+        assert!(OrderService::is_valid_status_transition(Processing, OnHold));
+        assert!(OrderService::is_valid_status_transition(OnHold, Processing));
+        assert!(OrderService::is_valid_status_transition(OnHold, Canceled));
+        // And it must NOT have widened: no skipping Pending -> Shipped.
+        assert!(!OrderService::is_valid_status_transition(Pending, Shipped));
+        assert!(!OrderService::is_valid_status_transition(OnHold, Shipped));
+    }
 
     #[test]
     fn test_is_valid_status_transition() {

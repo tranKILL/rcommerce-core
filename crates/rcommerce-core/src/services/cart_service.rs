@@ -1,9 +1,27 @@
+// Copyright (C) 2026 PDG Global Limited (Hong Kong)
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// This file is part of rCommerce.
+//
+// rCommerce is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published
+// by the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// rCommerce is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with rCommerce.  If not, see <https://www.gnu.org/licenses/>.
+
 //! Cart Service
 //!
 //! Handles all cart-related business logic including bundle product expansion,
 //! tax calculation, and checkout preparation.
 
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 use chrono::{Duration, Utc};
 use rust_decimal::Decimal;
@@ -14,7 +32,7 @@ use uuid::Uuid;
 use crate::{
     models::{
         AddToCartInput, Address, ApplyCouponInput, Cart, CartIdentifier, CartItem, CartWithItems,
-        UpdateCartItemInput,
+        UpdateCartItemInput, MAX_CART_LINE_QUANTITY,
     },
     repository::{CartRepository, CouponRepository, Database},
     services::{BundleService, CouponService},
@@ -158,6 +176,78 @@ impl CartService {
         let items = self.cart_repo.get_items(cart_id).await?;
 
         Ok(CartWithItems { cart, items })
+    }
+
+    /// Each cart line's price per pack, keyed by line: the prices the
+    /// customer saw, taken before `refresh_prices` reprices the cart
+    pub async fn line_prices(&self, cart_id: Uuid) -> Result<HashMap<Uuid, Decimal>> {
+        let items = self.cart_repo.get_items(cart_id).await?;
+        Ok(items.into_iter().map(|i| (i.id, i.unit_price)).collect())
+    }
+
+    /// Check every sellable cart line against current prices before an
+    /// order is made (issue #49). Returns item_id -> effective pack size
+    /// (variant's pack_size when set, else the product's) for the order-item
+    /// snapshot.
+    ///
+    /// Regular lines are repriced by `refresh_prices` (price lists and
+    /// catalogue promotions, per pack); `shown` holds their prices from
+    /// before that refresh (see `line_prices`). Bundle parents reprice here
+    /// at the bundle's stored price (pack size 1); bundle component lines
+    /// are untouched.
+    ///
+    /// Never charge a different total silently: if any line's price moved,
+    /// the cart keeps the current prices and a "prices changed" validation
+    /// error asks the customer to confirm the new total.
+    pub async fn reprice_from_current_prices(
+        &self,
+        cart_id: Uuid,
+        shown: &HashMap<Uuid, Decimal>,
+    ) -> Result<HashMap<Uuid, i32>> {
+        let items = self.cart_repo.get_items(cart_id).await?;
+        let Some(db) = &self.db else {
+            // Mock-repository mode has no product store to reprice from;
+            // legacy behavior (prices as added, pack size 1).
+            return Ok(items.into_iter().map(|i| (i.id, 1)).collect());
+        };
+        let catalogue = CurrentCatalogue::load(db.pool(), &items).await?;
+        let mut pack_sizes = HashMap::new();
+        let mut changed = false;
+        for item in &items {
+            if line_flag(item, "is_bundle_component") {
+                pack_sizes.insert(item.id, 1);
+                continue;
+            }
+            let (bundle_price, pack_size) = catalogue.line(item)?;
+            pack_sizes.insert(item.id, pack_size);
+            match bundle_price {
+                Some(price) if price != item.unit_price => {
+                    changed = true;
+                    // Refresh the line subtotal too: cart recalculation sums
+                    // the stored subtotals, it does not re-multiply unit_price.
+                    sqlx::query(
+                        "UPDATE cart_items SET unit_price = $1, subtotal = $1 * quantity, \
+                         updated_at = NOW() WHERE id = $2",
+                    )
+                    .bind(price)
+                    .bind(item.id)
+                    .execute(db.pool())
+                    .await?;
+                }
+                Some(_) => {}
+                None => changed |= shown.get(&item.id) != Some(&item.unit_price),
+            }
+        }
+
+        if changed {
+            self.recalculate_cart(cart_id).await?;
+            return Err(Error::validation(
+                "Prices have changed since items were added to your cart. \
+                 Your cart has been updated with the current prices — \
+                 please review the new total and check out again.",
+            ));
+        }
+        Ok(pack_sizes)
     }
 
     /// Get product weights for cart items (product_id -> weight in kg)
@@ -896,30 +986,6 @@ impl CartService {
     }
 
     /// Merge guest cart into customer cart
-    /// Move one guest line into the customer's cart. The same product (and variant)
-    /// already there gets the quantities added, as `add_item` does: a second row
-    /// would break the cart's unique (product, variant) index.
-    async fn merge_item(&self, cart_id: Uuid, item: CartItem) -> Result<()> {
-        let existing = self
-            .cart_repo
-            .find_item(cart_id, item.product_id, item.variant_id)
-            .await?;
-        if let Some(mut line) = existing {
-            line.quantity += item.quantity;
-            line.calculate_totals();
-            line.updated_at = Utc::now();
-            return self.cart_repo.update_item(&line).await;
-        }
-        let moved = CartItem {
-            id: Uuid::new_v4(),
-            cart_id,
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
-            ..item
-        };
-        self.cart_repo.add_item(&moved).await
-    }
-
     pub async fn merge_carts(&self, session_token: &str, customer_id: Uuid) -> Result<Cart> {
         let guest_cart = self.cart_repo.find_active_by_session(session_token).await?;
 
@@ -927,10 +993,14 @@ impl CartService {
 
         match (guest_cart, customer_cart) {
             (Some(guest), Some(customer)) => {
-                // Merge items from guest cart into customer cart
-                let guest_items = self.cart_repo.get_items(guest.id).await?;
-                for item in guest_items {
-                    self.merge_item(customer.id, item).await?;
+                // Merge guest lines into the customer cart under the per-line
+                // cap: matching lines combine (clamped at the cap), bundle
+                // children regenerate from the merged parent, no duplicate
+                // lines. Repeated merges can never accumulate past the cap.
+                if let Some(mutation) = self.postgres_mutation() {
+                    mutation.merge_items(guest.id, customer.id).await?;
+                } else {
+                    self.merge_items_legacy(guest.id, customer.id).await?;
                 }
 
                 // Mark guest cart as converted
@@ -972,6 +1042,158 @@ impl CartService {
         }
     }
 
+    /// In-memory-repository version of the capped merge: same semantics as
+    /// PostgresCartMutation::merge_items (combine matching lines clamped at
+    /// the cap, regenerate bundle children from the merged parent, refuse
+    /// bundle conflicts), without row locks.
+    async fn merge_items_legacy(&self, from_cart_id: Uuid, to_cart_id: Uuid) -> Result<()> {
+        fn flag(item: &CartItem, key: &str) -> bool {
+            item.custom_attributes
+                .as_ref()
+                .and_then(|a| a.get(key))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+        }
+        fn meta_id(item: &CartItem, key: &str) -> Option<Uuid> {
+            item.custom_attributes
+                .as_ref()
+                .and_then(|a| a.get(key))
+                .and_then(|v| v.as_str())
+                .and_then(|s| s.parse().ok())
+        }
+
+        let guest_items = self.cart_repo.get_items(from_cart_id).await?;
+        let items = self.cart_repo.get_items(to_cart_id).await?;
+
+        for guest in &guest_items {
+            if guest.quantity <= 0 || flag(guest, "is_bundle_component") {
+                continue;
+            }
+            if flag(guest, "is_bundle_parent") {
+                let bundle_id = meta_id(guest, "bundle_product_id")
+                    .ok_or_else(|| Error::internal("Bundle parent metadata is missing"))?;
+                let parent = items
+                    .iter()
+                    .find(|i| i.product_id == guest.product_id && i.variant_id.is_none());
+                if let Some(p) = parent {
+                    if !flag(p, "is_bundle_parent")
+                        || meta_id(p, "bundle_product_id") != Some(bundle_id)
+                    {
+                        return Err(Error::validation(
+                            "The bundle conflicts with an existing cart item",
+                        ));
+                    }
+                    if p.quantity <= 0 {
+                        return Err(Error::internal("Bundle parent has an invalid quantity"));
+                    }
+                }
+                let merged = parent
+                    .map_or(0, |p| p.quantity)
+                    .checked_add(guest.quantity)
+                    .ok_or_else(|| Error::validation("Quantity is too large"))?
+                    .min(MAX_CART_LINE_QUANTITY);
+
+                let mut multipliers: Vec<(Uuid, i32, &CartItem)> = Vec::new();
+                for child in items.iter().filter(|c| {
+                    flag(c, "is_bundle_component")
+                        && meta_id(c, "bundle_parent_id") == Some(bundle_id)
+                }) {
+                    let pq = parent.map_or(guest.quantity, |p| p.quantity);
+                    if child.quantity % pq != 0 {
+                        return Err(Error::internal("Bundle component quantity is inconsistent"));
+                    }
+                    multipliers.push((child.product_id, child.quantity / pq, child));
+                }
+                let guest_only: Vec<&CartItem> = guest_items
+                    .iter()
+                    .filter(|c| {
+                        flag(c, "is_bundle_component")
+                            && meta_id(c, "bundle_parent_id") == Some(bundle_id)
+                            && !multipliers.iter().any(|(id, _, _)| *id == c.product_id)
+                    })
+                    .collect();
+                for child in guest_only {
+                    if child.quantity % guest.quantity != 0 {
+                        return Err(Error::internal("Bundle component quantity is inconsistent"));
+                    }
+                    multipliers.push((child.product_id, child.quantity / guest.quantity, child));
+                }
+
+                if let Some(p) = parent {
+                    let mut p = p.clone();
+                    p.quantity = merged;
+                    p.calculate_totals();
+                    self.cart_repo.update_item(&p).await?;
+                } else {
+                    let mut p = guest.clone();
+                    p.id = Uuid::new_v4();
+                    p.cart_id = to_cart_id;
+                    p.quantity = merged;
+                    p.calculate_totals();
+                    self.cart_repo.add_item(&p).await?;
+                }
+                for (product_id, multiplier, source) in multipliers {
+                    let requested = multiplier.checked_mul(merged).ok_or_else(|| {
+                        Error::validation("Bundle component quantity is too large")
+                    })?;
+                    let existing = items
+                        .iter()
+                        .find(|i| i.product_id == product_id && i.variant_id.is_none());
+                    if let Some(e) = existing {
+                        if !flag(e, "is_bundle_component")
+                            || meta_id(e, "bundle_parent_id") != Some(bundle_id)
+                        {
+                            return Err(Error::validation(
+                                "A bundle component conflicts with an existing cart item",
+                            ));
+                        }
+                        let mut e = e.clone();
+                        e.quantity = requested;
+                        e.calculate_totals();
+                        self.cart_repo.update_item(&e).await?;
+                    } else {
+                        let mut c = source.clone();
+                        c.id = Uuid::new_v4();
+                        c.cart_id = to_cart_id;
+                        c.quantity = requested;
+                        c.calculate_totals();
+                        self.cart_repo.add_item(&c).await?;
+                    }
+                }
+            } else {
+                let existing = items
+                    .iter()
+                    .find(|i| i.product_id == guest.product_id && i.variant_id == guest.variant_id);
+                if let Some(e) = existing {
+                    if flag(e, "is_bundle_parent") || flag(e, "is_bundle_component") {
+                        return Err(Error::validation(
+                            "This product already belongs to a bundle in the cart",
+                        ));
+                    }
+                }
+                let merged = existing
+                    .map_or(0, |e| e.quantity)
+                    .checked_add(guest.quantity)
+                    .ok_or_else(|| Error::validation("Quantity is too large"))?
+                    .min(MAX_CART_LINE_QUANTITY);
+                if let Some(e) = existing {
+                    let mut e = e.clone();
+                    e.quantity = merged;
+                    e.calculate_totals();
+                    self.cart_repo.update_item(&e).await?;
+                } else {
+                    let mut n = guest.clone();
+                    n.id = Uuid::new_v4();
+                    n.cart_id = to_cart_id;
+                    n.quantity = merged;
+                    n.calculate_totals();
+                    self.cart_repo.add_item(&n).await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Clear cart (remove all items)
     pub async fn clear_cart(&self, cart_id: Uuid) -> Result<()> {
         if let Some(mutation) = self.postgres_mutation() {
@@ -990,6 +1212,81 @@ impl CartService {
     }
 }
 
+/// Whether a cart line carries the boolean attribute `key`
+fn line_flag(item: &CartItem, key: &str) -> bool {
+    item.custom_attributes
+        .as_ref()
+        .and_then(|a| a.get(key))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
+/// What checkout needs from the catalogue for a cart's lines, read with one
+/// query per table
+struct CurrentCatalogue {
+    /// product -> (price, pack size)
+    products: HashMap<Uuid, (Decimal, i32)>,
+    /// variant -> (its product, its pack size when set)
+    variants: HashMap<Uuid, (Uuid, Option<i32>)>,
+}
+
+impl CurrentCatalogue {
+    async fn load(pool: &sqlx::PgPool, items: &[CartItem]) -> Result<Self> {
+        let sellable = items
+            .iter()
+            .filter(|i| !line_flag(i, "is_bundle_component"));
+        let product_ids: Vec<Uuid> = sellable.clone().map(|i| i.product_id).collect();
+        let variant_ids: Vec<Uuid> = sellable.filter_map(|i| i.variant_id).collect();
+        let product_rows: Vec<(Uuid, Decimal, i32)> =
+            sqlx::query_as("SELECT id, price, pack_size FROM products WHERE id = ANY($1)")
+                .bind(&product_ids)
+                .fetch_all(pool)
+                .await?;
+        let variant_rows: Vec<(Uuid, Uuid, Option<i32>)> = sqlx::query_as(
+            "SELECT id, product_id, pack_size FROM product_variants WHERE id = ANY($1)",
+        )
+        .bind(&variant_ids)
+        .fetch_all(pool)
+        .await?;
+        Ok(Self {
+            products: product_rows
+                .into_iter()
+                .map(|(id, price, pack)| (id, (price, pack)))
+                .collect(),
+            variants: variant_rows
+                .into_iter()
+                .map(|(id, product, pack)| (id, (product, pack)))
+                .collect(),
+        })
+    }
+
+    /// A line's pack size, with its current price when this check owns it:
+    /// `Some` for a bundle parent (the bundle's stored price), `None` for any
+    /// other line (priced by the price-list repricer, which skips exactly the
+    /// lines marked as bundle parents)
+    fn line(&self, item: &CartItem) -> Result<(Option<Decimal>, i32)> {
+        let (price, product_pack) = self
+            .products
+            .get(&item.product_id)
+            .ok_or_else(|| Error::not_found("Product not found"))?;
+        if line_flag(item, "is_bundle_parent") {
+            return Ok((Some(*price), 1));
+        }
+        let pack_size = match item.variant_id {
+            Some(variant_id) => {
+                let (_, variant_pack) = self
+                    .variants
+                    .get(&variant_id)
+                    .filter(|(product, _)| *product == item.product_id)
+                    .ok_or_else(|| Error::not_found("Product variant not found"))?;
+                crate::models::effective_pack_size(*product_pack, *variant_pack)
+            }
+            None => *product_pack,
+        };
+        Ok((None, pack_size))
+    }
+}
+
 /// Product details needed to add item to cart
 #[derive(Debug, Clone)]
 pub struct ProductDetails {
@@ -1001,6 +1298,9 @@ pub struct ProductDetails {
     pub image_url: Option<String>,
     pub requires_shipping: bool,
     pub is_gift_card: bool,
+    /// Effective pack size (units per pack) for this line. `unit_price` is
+    /// already per-pack; stock checks convert packs to units with this.
+    pub pack_size: i32,
 }
 
 /// Bundle component details for cart

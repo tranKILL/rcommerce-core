@@ -1,3 +1,21 @@
+// Copyright (C) 2026 PDG Global Limited (Hong Kong)
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// This file is part of rCommerce.
+//
+// rCommerce is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published
+// by the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// rCommerce is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with rCommerce.  If not, see <https://www.gnu.org/licenses/>.
+
 //! Setup wizard for R Commerce CLI
 //!
 //! Interactive configuration wizard to help users set up their R Commerce instance.
@@ -248,12 +266,12 @@ async fn setup_security(mut config: Config) -> Result<Config, String> {
     }
 
     let jwt_expiry: u64 = Input::new()
-        .with_prompt("JWT token expiry (hours)")
-        .default(24)
+        .with_prompt("Access token expiry (minutes)")
+        .default(30)
         .interact()
         .map_err(|e| format!("Input error: {}", e))?;
 
-    config.security.jwt.expiry_hours = jwt_expiry;
+    config.security.jwt.expiry_minutes = jwt_expiry;
 
     // Rate limiting
     let enable_rate_limiting = Confirm::new()
@@ -511,6 +529,12 @@ async fn setup_payment_gateways(mut config: Config) -> Result<Config, String> {
             config.payment.default_gateway = "stripe".to_string();
         } else if test_mode {
             config.payment.default_gateway = "mock".to_string();
+            println!(
+                "{}",
+                "ℹ️  The mock gateway exists only in builds with the `mock-gateway` cargo feature \
+                 (development/test tooling); a release build will refuse test_mode = true."
+                    .dimmed()
+            );
         }
 
         println!("{}", "✓ Payment gateways configured".green());

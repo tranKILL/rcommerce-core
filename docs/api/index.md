@@ -38,6 +38,7 @@ R Commerce provides a complete API-first ecommerce platform with:
 | [23-promotion-preview.md](23-promotion-preview.md) | What a draft promotion would do: reach, prices, example carts, overlaps |
 | [24-offline-catalogue.md](24-offline-catalogue.md) | The catalogue apps keep on the device: version and pages of codes, titles, prices |
 | [25-suspicious-sign-ins.md](25-suspicious-sign-ins.md) | Sign-ins recorded and scored: owner e-mails, "This wasn't me", extra step or refusal, recent sign-ins |
+| [admin-sessions.md](admin-sessions.md) | Browser admin sign-in, two-factor sign-in, re-confirmation |
 
 ## API Endpoints
 

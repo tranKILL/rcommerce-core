@@ -46,6 +46,7 @@ struct ItemRow {
     returned: i32,
     price: Decimal,
     tax_amount: Decimal,
+    pack_size: i32,
 }
 
 /// An order line as a return sees it
@@ -64,12 +65,22 @@ pub struct ReturnableLine {
     pub unit_price: Decimal,
     /// VAT percentage
     pub vat_rate: Decimal,
+    /// Units in one pack: `quantity`, `returned` and `unit_price` count packs
+    /// (1: single units)
+    pub pack_size: i32,
 }
 
 impl ReturnableLine {
     /// Units that can still come back
     pub fn left(&self) -> i32 {
         (self.quantity - self.returned).max(0)
+    }
+
+    /// The stock units in `quantity` of this line
+    fn stock_units(&self, quantity: i32) -> Result<i32> {
+        quantity
+            .checked_mul(self.pack_size.max(1))
+            .ok_or_else(|| Error::validation("Too many units to put back in stock"))
     }
 
     /// `quantity` units excl. VAT, before any discount
@@ -91,6 +102,7 @@ impl From<ItemRow> for ReturnableLine {
             returned: row.returned,
             unit_price: row.price,
             vat_rate: rate_of(net, row.tax_amount),
+            pack_size: row.pack_size,
         }
     }
 }
@@ -171,7 +183,7 @@ pub async fn returnable(conn: &mut PgConnection, order: Uuid) -> Result<Returnab
     .await?
     .ok_or_else(|| Error::not_found("Order not found"))?;
     let items: Vec<ItemRow> = sqlx::query_as(
-        "SELECT oi.id, oi.product_id, oi.variant_id, oi.title, oi.sku, oi.quantity, oi.price, oi.tax_amount, \
+        "SELECT oi.id, oi.product_id, oi.variant_id, oi.title, oi.sku, oi.quantity, oi.price, oi.tax_amount, oi.pack_size, \
          COALESCE((SELECT SUM(rl.quantity) FROM order_return_lines rl WHERE rl.order_item_id = oi.id), 0)::int AS returned \
          FROM order_items oi WHERE oi.order_id = $1 AND COALESCE(oi.is_bundle_component, false) = false \
          ORDER BY oi.created_at, oi.id",
@@ -495,7 +507,11 @@ pub async fn restock(tx: &mut Transaction<'_, Postgres>, record: &ReturnRecord<'
         .fetch_all(&mut **tx)
         .await?;
         let goods = if parts.is_empty() {
-            vec![(line.product_id, line.variant_id, wanted.quantity)]
+            vec![(
+                line.product_id,
+                line.variant_id,
+                line.stock_units(wanted.quantity)?,
+            )]
         } else {
             parts
                 .into_iter()
@@ -604,7 +620,23 @@ mod tests {
             returned: 0,
             unit_price: price,
             vat_rate: rate,
+            pack_size: 1,
         }
+    }
+
+    #[test]
+    fn packs_go_back_in_stock_as_units() {
+        let packs = ReturnableLine {
+            pack_size: 6,
+            ..line(1, 2, dec!(15.00), dec!(21))
+        };
+        assert_eq!(packs.stock_units(2).unwrap(), 12);
+        assert_eq!(line(2, 3, dec!(1), dec!(21)).stock_units(3).unwrap(), 3);
+        let huge = ReturnableLine {
+            pack_size: 1000,
+            ..packs
+        };
+        assert!(huge.stock_units(i32::MAX).is_err());
     }
 
     fn order(lines: Vec<ReturnableLine>, discount: Decimal) -> Returnable {

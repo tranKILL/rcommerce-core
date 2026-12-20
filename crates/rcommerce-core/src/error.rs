@@ -1,3 +1,21 @@
+// Copyright (C) 2026 PDG Global Limited (Hong Kong)
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// This file is part of rCommerce.
+//
+// rCommerce is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published
+// by the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// rCommerce is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with rCommerce.  If not, see <https://www.gnu.org/licenses/>.
+
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -205,6 +223,23 @@ impl Error {
 }
 
 impl Error {
+    /// Client-safe message, one rule for the whole API: client errors (4xx)
+    /// keep their message; server failures (5xx) get a generic one — their
+    /// details (SQL, constraint names, upstream hosts, file paths) belong in
+    /// the log, never in a response body. Handlers that build their error
+    /// JSON by hand use this too, so no route can leak a different way.
+    pub fn public_message(&self) -> String {
+        let status = self.status_code();
+        if status >= 500 {
+            match status {
+                503 => "Service temporarily unavailable".to_string(),
+                _ => "Internal server error".to_string(),
+            }
+        } else {
+            self.to_string()
+        }
+    }
+
     /// Get HTTP status code for error
     pub fn status_code(&self) -> u16 {
         match self {
@@ -225,17 +260,6 @@ impl Error {
             Error::RateLimit(_) => 429,
             Error::HttpError(code, _) => code.as_u16(),
             Error::Other(_) => 500,
-        }
-    }
-
-    /// The message a client may see: the error itself for client errors
-    /// (4xx), a generic text for server failures (5xx), which can carry SQL,
-    /// constraint names, file paths or upstream hosts
-    pub fn public_message(&self) -> String {
-        match self.status_code() {
-            503 => "Service temporarily unavailable".to_string(),
-            500.. => "Internal server error".to_string(),
-            _ => self.to_string(),
         }
     }
 
@@ -323,7 +347,8 @@ impl Default for ValidationErrors {
 impl axum::response::IntoResponse for Error {
     fn into_response(self) -> axum::response::Response {
         let status = self.status_code();
-        // Server-side failures are logged in full; the client gets public_message()
+        // Server-side failures (database, config, I/O...) can carry SQL, constraint
+        // names or file paths: log them, and give the client a generic message.
         if status >= 500 {
             tracing::error!(category = self.category(), "request failed: {}", self);
         }
@@ -351,6 +376,27 @@ impl axum::response::IntoResponse for Error {
 mod response_tests {
     use super::Error;
     use axum::response::IntoResponse;
+
+    /// One rule for the whole API: 4xx keep their text, 5xx are generic.
+    #[test]
+    fn public_message_hides_server_failures() {
+        let db = Error::Database(sqlx::Error::ColumnNotFound(
+            "customers.secret_column".to_string(),
+        ));
+        assert_eq!(db.public_message(), "Internal server error");
+        assert_eq!(
+            Error::Network("upstream.internal refused".into()).public_message(),
+            "Service temporarily unavailable"
+        );
+        assert_eq!(
+            Error::Validation("Phone number is required".into()).public_message(),
+            "Validation error: Phone number is required"
+        );
+        assert_eq!(
+            Error::Unauthorized("Invalid or expired token".into()).public_message(),
+            "Unauthorized: Invalid or expired token"
+        );
+    }
 
     async fn render(error: Error) -> (u16, serde_json::Value) {
         let response = error.into_response();

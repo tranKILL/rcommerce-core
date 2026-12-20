@@ -124,8 +124,11 @@ api_key_secret_length = 32
 # Generate with: openssl rand -base64 48
 secret = "change_this_to_a_secure_random_string_at_least_32_chars_long"
 
-# Token expiry time in hours (default: 24)
-expiry_hours = 24
+# Access-token lifetime in minutes (default: 30). Clients refresh quietly in
+# the background; keep it short so logout and password changes bite quickly.
+expiry_minutes = 30
+# Legacy override in whole hours: when set, it wins over expiry_minutes.
+# expiry_hours = 24
 
 # Two-step sign-in: authenticator apps and passkeys (docs/api/14-two-factor.md)
 # [security.mfa]
@@ -385,6 +388,114 @@ use_redis = false
 # redis_url = "redis://localhost:6379"
 
 # =============================================================================
+# DISPOSABLE EMAIL DOMAINS
+# =============================================================================
+# New customer addresses on disposable / temporary-inbox domains are refused
+# with "Please use a permanent email address": registration, checkout, the
+# newsletter signup and the contact form. A listed domain also covers its
+# subdomains (inbox.mailinator.com). Existing customers and orders are never
+# re-checked: a signed-in customer may keep checking out with the address on
+# their account, and admins may enter any address.
+#
+# The built-in list is the public disposable-email-domains project list
+# (CC0), embedded at build time; refresh it with
+# scripts/update-disposable-email-blocklist.sh.
+[disposable_email]
+# Refuse disposable domains (default: true)
+enabled = true
+
+# Extra domains to refuse on top of the built-in list (default: [])
+blocked_domains = []
+
+# Domains always accepted, even when the built-in list or blocked_domains
+# names them or a parent domain; the allowlist wins (default: [])
+allowed_domains = []
+
+# =============================================================================
+# TURNSTILE BOT CHECK (sign-up + contact form)
+# =============================================================================
+# Cloudflare Turnstile on the public sign-up (POST /auth/register) and contact
+# (POST /contact) forms. Off by default. When enabled, both fail closed: an
+# unset secret, a missing or empty token, a Cloudflare refusal, or any
+# siteverify error/timeout (5 s) refuses the request and nothing is stored or
+# sent. The storefront sends the token as `turnstile_token` in the JSON body.
+#
+# Generic: no store names or hosts are built in. One Cloudflare widget can
+# cover several storefront domains; list every domain it serves in
+# allowed_hostnames so a token minted for another site using the same key is
+# refused. The secret is server-side only — never commit it or expose it to
+# the browser (the browser uses the separate public site key).
+[turnstile]
+# Run the bot check on sign-up and contact (default: false)
+enabled = false
+
+# Cloudflare Turnstile secret key (required when enabled; empty fails closed)
+# secret = "your-turnstile-secret-key"
+
+# Hostnames a token may be minted for (the storefront domains sharing the
+# widget). When non-empty, a success for any other hostname is refused; empty
+# skips the hostname pin. Case-insensitive.
+# NOTE: Cloudflare's TEST secret always returns hostname "example.com". For
+# test-key runs leave this list empty (or add "example.com"); never keep
+# "example.com" in production.
+# allowed_hostnames = ["store.example.com", "www.example.com"]
+
+# =============================================================================
+# ADMIN SESSIONS
+# =============================================================================
+# Browser admin app sessions (POST /api/v1/admin/session). The session lives
+# server-side; the browser holds only a random token in the HttpOnly cookie
+# __Host-rc_admin (Secure, SameSite=Strict, Path=/). A session ends after the
+# idle limit without an authenticated request, and at the absolute limit after
+# sign-in whatever the activity. Sign-out, a password change or reset, and any
+# role change end sessions at once.
+#
+# The cookie is always Secure. Browsers accept Secure cookies from
+# http://localhost, so local development works without TLS; any other host
+# needs HTTPS.
+#
+# origin: the one origin the admin app is served from, scheme://host[:port]
+# (http or https, no path, no trailing slash), e.g. "https://admin.example.com".
+# Compared case-insensitively with the default port left out, as browsers send
+# it. Never derived from the request's Host header.
+#
+# Every cookie-authenticated request (GET included) and sign-in itself must
+# come from that origin, else 403 origin_not_allowed:
+#   - with an Origin header, it must equal admin.origin ("null" never does);
+#   - else with Sec-Fetch-Site, it must be same-origin or none;
+#   - else (neither header) only GET/HEAD are accepted.
+# Non-GET requests also still need X-Requested-With: rcommerce-admin.
+#
+# Unset (the default): cookie admin sessions are OFF. Sign-in answers 403
+# admin_sessions_disabled, a session cookie is not honoured (same 403), and a
+# warning is logged at startup. Bearer tokens and API keys are unaffected.
+#
+# Deployment: serve the admin app on its own host and route /api/ on that
+# same host to the API, so its calls are same-origin and need no CORS entry.
+# A storefront may stay in server.cors.allowed_origins for its own calls: the
+# check above refuses the admin cookie from it. Never serve the admin on the
+# storefront's origin: script injected into a same-origin storefront page
+# sends the right Origin and defeats any header check.
+[admin]
+# origin = "https://admin.example.com"
+# Sessions signed in without a second factor
+session_idle_minutes = 15
+session_absolute_hours = 4
+# Sessions signed in with a second factor (TOTP authenticator app)
+session_idle_minutes_second_factor = 30
+session_absolute_hours_second_factor = 8
+# Key that seals admins' authenticator secrets at rest (AES-256-GCM):
+# base64 of 32 random bytes, e.g. `openssl rand -base64 32`. Keep it secret
+# and keep it stable: enrolled admins cannot finish signing in without it
+# (an operator can run `rcommerce admin reset-2fa <email>`). The environment
+# variable RCOMMERCE_ADMIN_TOTP_KEY is used when this is not set. Unset:
+# two-factor enrolment is refused (two_factor_unavailable).
+# totp_key = "<base64 32-byte key>"
+# Require every admin to sign in with a second factor; admins without one
+# can only enrol until they do. Needs totp_key (startup fails otherwise).
+require_2fa = false
+
+# =============================================================================
 # FEATURE FLAGS
 # =============================================================================
 [features]
@@ -550,11 +661,14 @@ format = "Json"
 # PAYMENT GATEWAYS
 # =============================================================================
 [payment]
-# Checkout gateway: "mock", "stripe", or "airwallex".
-# Mock requires test_mode = true and must never be used in production.
+# Checkout gateway: "stripe", "airwallex", or "mock".
+# "mock" exists only in builds compiled with the `mock-gateway` cargo feature
+# (development and test tooling) and additionally requires test_mode = true.
+# A release build (default features) does not contain it and refuses to start
+# with test_mode = true or default_gateway = "mock".
 default_gateway = "mock"
 
-# Enable the mock gateway for local development and test servers.
+# Register the mock gateway (development/test builds only, see above).
 # For production, set test_mode = false, select "airwallex" or "stripe",
 # and enable that gateway with valid credentials below.
 test_mode = true

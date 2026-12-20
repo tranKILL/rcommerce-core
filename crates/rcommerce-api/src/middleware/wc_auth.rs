@@ -1,3 +1,21 @@
+// Copyright (C) 2026 PDG Global Limited (Hong Kong)
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// This file is part of rCommerce.
+//
+// rCommerce is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published
+// by the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// rCommerce is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with rCommerce.  If not, see <https://www.gnu.org/licenses/>.
+
 //! WooCommerce-compatible Basic Auth middleware.
 //!
 //! WooCommerce uses HTTP Basic Auth with consumer_key as username and
@@ -59,31 +77,19 @@ pub async fn wc_auth_middleware(
     mut request: Request<Body>,
     next: Next,
 ) -> Result<Response, impl IntoResponse> {
-    let method = request.method().clone();
-    let uri = request.uri().clone();
-    let headers = request.headers().clone();
+    let path = request.uri().path().to_string();
 
     tracing::info!(
-        "[WC] {} {} | User-Agent: {} | Authorization: {}",
-        method,
-        uri,
-        headers
-            .get("user-agent")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("(none)"),
-        headers
-            .get("authorization")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("(none)"),
+        "{}",
+        request_log_line(request.method(), request.uri(), request.headers())
     );
 
-    let credentials =
-        extract_basic_auth(request.headers()).or_else(|| extract_query_credentials(request.uri()));
+    let credentials = extract_credentials(request.headers(), request.uri());
 
     let (ck, cs) = match credentials {
         Some(creds) => creds,
         None => {
-            tracing::warn!("[WC] No credentials found in request to {}", uri);
+            tracing::warn!("[WC] No credentials found in request to {}", path);
             return Err(wc_error_response(
                 401,
                 "woocommerce_rest_cannot_view",
@@ -92,25 +98,14 @@ pub async fn wc_auth_middleware(
         }
     };
 
-    tracing::info!(
-        "[WC] Extracted consumer_key: {}...{}",
-        &ck[..ck.len().min(8)],
-        if ck.len() > 8 {
-            &ck[ck.len() - 3..]
-        } else {
-            ""
-        }
-    );
+    tracing::info!("[WC] Extracted consumer_key: {}", redacted_key(&ck));
 
     // Strip ck_ and cs_ prefixes to get the rCommerce key format
     let prefix = ck.strip_prefix("ck_").unwrap_or(&ck);
     let secret = cs.strip_prefix("cs_").unwrap_or(&cs);
     let full_key = format!("{}.{}", prefix, secret);
 
-    tracing::info!(
-        "[WC] Verifying key prefix: {}...",
-        &prefix[..prefix.len().min(8)]
-    );
+    tracing::info!("[WC] Verifying key prefix: {}", redacted_key(prefix));
 
     let key_record = match repo.verify_key(&full_key).await {
         Ok(Some(record)) => {
@@ -120,7 +115,7 @@ pub async fn wc_auth_middleware(
         Ok(None) => {
             tracing::warn!(
                 "[WC] Key verification failed — key not found or revoked (prefix: {})",
-                prefix
+                redacted_key(prefix)
             );
             return Err(wc_error_response(
                 401,
@@ -163,6 +158,48 @@ pub async fn wc_auth_middleware(
     Ok(response)
 }
 
+/// The request log line: method, path, User-Agent and whether an
+/// Authorization header was present. Credentials arrive in the query string
+/// (`consumer_key`/`consumer_secret`) and in the Authorization header, so the
+/// query string and the header value are deliberately left out.
+fn request_log_line(
+    method: &axum::http::Method,
+    uri: &axum::http::Uri,
+    headers: &axum::http::HeaderMap,
+) -> String {
+    format!(
+        "[WC] {} {} | User-Agent: {} | Authorization: {}",
+        method,
+        uri.path(),
+        headers
+            .get("user-agent")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("(none)"),
+        if headers.contains_key("authorization") {
+            "(present)"
+        } else {
+            "(none)"
+        },
+    )
+}
+
+/// A consumer key reduced to a short prefix for logs; never the whole key and
+/// never the secret.
+fn redacted_key(key: &str) -> String {
+    let prefix: String = key.chars().take(8).collect();
+    format!("{prefix}…")
+}
+
+/// Credential extraction the middleware uses: a well-formed Authorization
+/// header wins over URL query credentials, so a stale query key cannot
+/// override a fresh header credential.
+fn extract_credentials(
+    headers: &axum::http::HeaderMap,
+    uri: &axum::http::Uri,
+) -> Option<(String, String)> {
+    extract_basic_auth(headers).or_else(|| extract_query_credentials(uri))
+}
+
 /// Extract ck_xxx:cs_xxx from Basic Auth header
 fn extract_basic_auth(headers: &axum::http::HeaderMap) -> Option<(String, String)> {
     let header = headers
@@ -170,23 +207,19 @@ fn extract_basic_auth(headers: &axum::http::HeaderMap) -> Option<(String, String
         .to_str()
         .ok()?;
 
-    tracing::debug!(
-        "[WC] Raw Authorization header: {}",
-        &header[..header.len().min(40)]
-    );
-
     let encoded = header.strip_prefix("Basic ")?.trim();
     let decoded = base64::engine::general_purpose::STANDARD
         .decode(encoded)
         .ok()?;
     let credentials = String::from_utf8(decoded).ok()?;
 
-    tracing::debug!(
-        "[WC] Decoded Basic auth: {}...",
-        &credentials[..credentials.len().min(20)]
-    );
-
     let (key, secret) = credentials.split_once(':')?;
+
+    // Same rule as the query path: empty credentials are malformed, so they
+    // fall through to the URL fallback instead of winning the precedence.
+    if key.is_empty() || secret.is_empty() {
+        return None;
+    }
 
     Some((key.to_string(), secret.to_string()))
 }
@@ -207,4 +240,167 @@ fn extract_query_credentials(uri: &axum::http::Uri) -> Option<(String, String)> 
     }
 
     Some((key.to_string(), secret.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::{HeaderMap, HeaderValue, Method, Uri};
+
+    #[test]
+    fn request_log_line_contains_no_credentials() {
+        let uri: Uri = "/wp-json/wc/v3/orders?consumer_key=ck_public_part_123\
+                        &consumer_secret=cs_the_secret_value&page=2"
+            .parse()
+            .unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "authorization",
+            HeaderValue::from_static("Basic Y2tfcHVibGljX3BhcnRfMTIzOmNzX3RoZV9zZWNyZXRfdmFsdWU="),
+        );
+        headers.insert("user-agent", HeaderValue::from_static("WooCommerce/8.0"));
+
+        let line = request_log_line(&Method::GET, &uri, &headers);
+
+        assert!(line.contains("GET /wp-json/wc/v3/orders"), "{line}");
+        assert!(line.contains("User-Agent: WooCommerce/8.0"), "{line}");
+        assert!(line.contains("Authorization: (present)"), "{line}");
+        for leaked in [
+            "cs_the_secret_value",
+            "consumer_secret",
+            "ck_public_part_123",
+            "consumer_key",
+            "Y2tfcHVibGlj",
+            "Basic ",
+            "page=2",
+            "?",
+        ] {
+            assert!(!line.contains(leaked), "{leaked:?} leaked into {line:?}");
+        }
+
+        let anonymous = request_log_line(&Method::GET, &uri, &HeaderMap::new());
+        assert!(anonymous.contains("Authorization: (none)"), "{anonymous}");
+        assert!(!anonymous.contains("cs_the_secret_value"));
+    }
+
+    #[test]
+    fn redacted_key_keeps_only_a_short_prefix() {
+        assert_eq!(redacted_key("ck_1234567890abcdef"), "ck_12345…");
+        assert_eq!(redacted_key("ck_1"), "ck_1…");
+        assert!(!redacted_key("ck_1234567890abcdef").contains("90abcdef"));
+    }
+
+    #[test]
+    fn query_credentials_are_extracted_but_not_logged() {
+        let uri: Uri = "/wp-json/wc/v3/orders?consumer_key=ck_a&consumer_secret=cs_b"
+            .parse()
+            .unwrap();
+        assert_eq!(
+            extract_query_credentials(&uri),
+            Some(("ck_a".to_string(), "cs_b".to_string()))
+        );
+        assert!(!request_log_line(&Method::GET, &uri, &HeaderMap::new()).contains("cs_b"));
+    }
+
+    fn headers_with(value: &str) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert(
+            axum::http::header::AUTHORIZATION,
+            HeaderValue::from_str(value).unwrap(),
+        );
+        h
+    }
+
+    fn basic(user: &str, pass: &str) -> String {
+        use base64::Engine;
+        format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"))
+        )
+    }
+
+    #[test]
+    fn basic_header_round_trips_ck_cs() {
+        let h = headers_with(&basic("ck_live_abc", "cs_live_xyz"));
+        assert_eq!(
+            extract_basic_auth(&h),
+            Some(("ck_live_abc".to_string(), "cs_live_xyz".to_string()))
+        );
+    }
+
+    #[test]
+    fn malformed_headers_are_ignored() {
+        assert_eq!(extract_basic_auth(&headers_with("Bearer xyz")), None);
+        assert_eq!(
+            extract_basic_auth(&headers_with("Basic !!!not-base64!!!")),
+            None
+        );
+        use base64::Engine;
+        let no_colon = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode("no-colon-here")
+        );
+        assert_eq!(extract_basic_auth(&headers_with(&no_colon)), None);
+        let non_utf8 = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode([0xFF, 0xFE, 0x3A, 0x01])
+        );
+        assert_eq!(extract_basic_auth(&headers_with(&non_utf8)), None);
+        assert_eq!(extract_basic_auth(&HeaderMap::new()), None);
+    }
+
+    #[test]
+    fn query_credentials_extracted_and_empty_rejected() {
+        let uri: Uri = "https://shop.example/wc/v3/orders?consumer_key=ck_q&consumer_secret=cs_q"
+            .parse()
+            .unwrap();
+        assert_eq!(
+            extract_query_credentials(&uri),
+            Some(("ck_q".to_string(), "cs_q".to_string()))
+        );
+        let empty: Uri = "https://shop.example/wc/v3/orders?consumer_key=&consumer_secret=cs_q"
+            .parse()
+            .unwrap();
+        assert_eq!(extract_query_credentials(&empty), None);
+        let missing: Uri = "https://shop.example/wc/v3/orders".parse().unwrap();
+        assert_eq!(extract_query_credentials(&missing), None);
+    }
+
+    #[test]
+    fn empty_header_credentials_fall_through_to_the_url() {
+        // `Basic Og==` is ":" — an empty key and secret. It must NOT win
+        // over valid URL credentials; the query rule applies to the header
+        // path too.
+        let headers = headers_with("Basic Og==");
+        let uri: Uri = "https://shop.example/wc/v3/orders?consumer_key=ck_q&consumer_secret=cs_q"
+            .parse()
+            .unwrap();
+        assert_eq!(
+            extract_credentials(&headers, &uri),
+            Some(("ck_q".to_string(), "cs_q".to_string()))
+        );
+    }
+
+    #[test]
+    fn header_wins_over_a_stale_url_key() {
+        // Some clients cannot send Authorization and rely on URL query
+        // credentials; when BOTH are present the header is authoritative.
+        // Tests the same extract_credentials the middleware calls, so the
+        // precedence cannot drift.
+        let headers = headers_with(&basic("ck_header", "cs_header"));
+        let uri: Uri =
+            "https://shop.example/wc/v3/orders?consumer_key=ck_stale&consumer_secret=cs_stale"
+                .parse()
+                .unwrap();
+        assert_eq!(
+            extract_credentials(&headers, &uri),
+            Some(("ck_header".to_string(), "cs_header".to_string()))
+        );
+        // With no header, the URL credentials are used (the client that
+        // cannot send Basic auth keeps working).
+        assert_eq!(
+            extract_credentials(&HeaderMap::new(), &uri),
+            Some(("ck_stale".to_string(), "cs_stale".to_string()))
+        );
+    }
 }

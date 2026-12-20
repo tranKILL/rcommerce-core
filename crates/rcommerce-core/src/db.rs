@@ -1,3 +1,21 @@
+// Copyright (C) 2026 PDG Global Limited (Hong Kong)
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// This file is part of rCommerce.
+//
+// rCommerce is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published
+// by the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// rCommerce is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with rCommerce.  If not, see <https://www.gnu.org/licenses/>.
+
 //! Database access utilities
 //!
 //! Pools are created from the configuration and passed to the services that
@@ -61,20 +79,29 @@ mod run_exclusive_tests {
     use super::run_exclusive;
     use tokio::sync::oneshot;
 
-    /// DB-backed: requires PostgreSQL via TEST_DATABASE_URL; skipped without it
+    /// DB-backed: requires PostgreSQL via TEST_DATABASE_URL; skipped without
+    /// it locally, failed without it in CI (see `skip_db_test`).
     async fn test_pool() -> Option<sqlx::PgPool> {
-        let url = std::env::var("TEST_DATABASE_URL").ok()?;
-        sqlx::postgres::PgPoolOptions::new()
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else {
+            crate::skip_db_test("TEST_DATABASE_URL not set");
+            return None;
+        };
+        match sqlx::postgres::PgPoolOptions::new()
             .max_connections(4)
             .connect(&url)
             .await
-            .ok()
+        {
+            Ok(pool) => Some(pool),
+            Err(e) => {
+                crate::skip_db_test(format!("cannot connect to {url}: {e}"));
+                None
+            }
+        }
     }
 
     #[tokio::test]
     async fn a_job_does_not_run_twice_at_once() {
         let Some(pool) = test_pool().await else {
-            eprintln!("Skipping: TEST_DATABASE_URL not set");
             return;
         };
         let name = format!("test-{}", uuid::Uuid::new_v4());
@@ -117,7 +144,6 @@ mod run_exclusive_tests {
     #[tokio::test]
     async fn a_failed_or_cancelled_run_frees_the_lock() {
         let Some(pool) = test_pool().await else {
-            eprintln!("Skipping: TEST_DATABASE_URL not set");
             return;
         };
         let name = format!("test-{}", uuid::Uuid::new_v4());

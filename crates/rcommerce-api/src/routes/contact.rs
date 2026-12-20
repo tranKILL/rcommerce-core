@@ -1,3 +1,21 @@
+// Copyright (C) 2026 PDG Global Limited (Hong Kong)
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// This file is part of rCommerce.
+//
+// rCommerce is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published
+// by the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// rCommerce is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with rCommerce.  If not, see <https://www.gnu.org/licenses/>.
+
 //! Contact form endpoint — sends customer inquiries to the store email.
 
 use axum::{extract::State, http::StatusCode, Json};
@@ -14,6 +32,10 @@ pub struct ContactRequest {
     #[serde(default)]
     pub order: Option<String>,
     pub message: String,
+    /// Cloudflare Turnstile token from the contact form. Required only when
+    /// `[turnstile]` is enabled; absent or empty then fails closed.
+    #[serde(default)]
+    pub turnstile_token: Option<String>,
 }
 
 const TOPICS: &[&str] = &[
@@ -43,6 +65,21 @@ pub async fn submit_contact(
     }
 
     let email = body.email.trim();
+    // Bot check before any validation or e-mail: when `[turnstile]` is on, a
+    // missing/invalid token or any siteverify failure refuses the submission
+    // and nothing is sent. Off by default this is a no-op.
+    let remote_ip = client_ip.ip().to_string();
+    if let Err(e) = state
+        .turnstile
+        .verify(body.turnstile_token.as_deref(), Some(remote_ip.as_str()))
+        .await
+    {
+        tracing::warn!("Contact Turnstile refusal: {e:?}");
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": rcommerce_core::turnstile::BOT_CHECK_REQUIRED})),
+        ));
+    }
     if !valid_email(email) {
         tracing::warn!(
             "Rejected contact submission with invalid email from IP: {}",
@@ -51,6 +88,14 @@ pub async fn submit_contact(
         return Err((
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({"error": "Valid email is required"})),
+        ));
+    }
+    if state.disposable_email.is_disposable_email(email) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": rcommerce_core::disposable_email::PERMANENT_EMAIL_REQUIRED
+            })),
         ));
     }
     if body.name.trim().is_empty() || body.name.len() > 200 || has_header_control_chars(&body.name)

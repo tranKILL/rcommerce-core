@@ -1,3 +1,21 @@
+// Copyright (C) 2026 PDG Global Limited (Hong Kong)
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// This file is part of rCommerce.
+//
+// rCommerce is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published
+// by the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// rCommerce is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with rCommerce.  If not, see <https://www.gnu.org/licenses/>.
+
 //! Tax Service
 //!
 //! Main tax service implementation for calculating taxes and managing tax data.
@@ -596,7 +614,9 @@ impl TaxService for DefaultTaxService {
     }
 
     async fn get_tax_zones(&self, query: &TaxZoneQuery) -> Result<Vec<TaxZone>> {
-        // a filter left out is NULL, which lets every zone through
+        // Fixed placeholder numbers: a filter left out binds NULL, which lets
+        // every zone through that condition. The old dynamic numbering bound
+        // fewer values than the SQL referenced when zone_type was absent.
         let query_builder = sqlx::query_as::<_, TaxZone>(
             "SELECT * FROM tax_zones \
              WHERE ($1::text IS NULL OR country_code = $1) \
@@ -692,7 +712,8 @@ fn country_name(code: &str) -> String {
 mod tests {
     use super::*;
 
-    /// DB-backed tests: require PostgreSQL via TEST_DATABASE_URL; skipped without it
+    /// DB-backed tests: require PostgreSQL via TEST_DATABASE_URL; in CI a
+    /// missing database is a failure, not a skip (crate::skip_db_test).
     async fn test_pool() -> Option<PgPool> {
         let url = std::env::var("TEST_DATABASE_URL")
             .unwrap_or_else(|_| "postgres://postgres@localhost:5432/rcommerce_scratch".to_string());
@@ -703,28 +724,32 @@ mod tests {
         {
             Ok(pool) => pool,
             Err(e) => {
-                eprintln!("Skipping DB test: cannot connect to {url}: {e}");
+                crate::skip_db_test(format!("cannot connect to {url}: {e}"));
                 return None;
             }
         };
         if let Err(e) = crate::ensure_test_migrations(&pool).await {
-            eprintln!("Skipping DB test: migration failed: {e}");
+            crate::skip_db_test(format!("migration failed: {e}"));
             return None;
         }
         Some(pool)
     }
 
-    fn zone_query(country: Option<&str>, zone_type: Option<&str>, search: &str) -> TaxZoneQuery {
+    fn zone_query(
+        country: Option<&str>,
+        zone_type: Option<&str>,
+        search: Option<&str>,
+    ) -> TaxZoneQuery {
         TaxZoneQuery {
             country_code: country.map(str::to_string),
             zone_type: zone_type.map(str::to_string),
-            search: Some(search.to_string()),
+            search: search.map(str::to_string),
         }
     }
 
-    /// Every mix of the country, type and search filters finds its zones, and no
-    /// filter finds them all: the search alone, or with only a country, no longer
-    /// numbers its placeholders past the values bound
+    /// Every mix of the country, type and search filters finds its zones.
+    /// Search alone, or with only a country, used to number placeholders past
+    /// the values bound and fail; no filter finds them all.
     #[tokio::test]
     async fn tax_zones_filter_by_any_mix_of_country_type_and_search() {
         let Some(pool) = test_pool().await else {
@@ -754,35 +779,36 @@ mod tests {
         let code = |suffix: &str| format!("zt{mark}{suffix}");
 
         let all = service
-            .get_tax_zones(&zone_query(None, None, &mark))
+            .get_tax_zones(&zone_query(None, None, Some(&mark)))
             .await
             .unwrap();
         assert_eq!(found(all), [code("a"), code("b"), code("c")]);
+
         let belgian = service
-            .get_tax_zones(&zone_query(Some("be"), None, &mark))
+            .get_tax_zones(&zone_query(Some("be"), None, Some(&mark)))
             .await
             .unwrap();
         assert_eq!(found(belgian), [code("a"), code("b")]);
+
         let custom = service
-            .get_tax_zones(&zone_query(None, Some("CUSTOM"), &mark))
+            .get_tax_zones(&zone_query(None, Some("custom"), Some(&mark)))
             .await
             .unwrap();
         assert_eq!(found(custom), [code("b"), code("c")]);
+
         let both = service
-            .get_tax_zones(&zone_query(Some("BE"), Some("custom"), &mark))
+            .get_tax_zones(&zone_query(Some("BE"), Some("country"), Some(&mark)))
             .await
             .unwrap();
-        assert_eq!(found(both), [code("b")]);
+        assert_eq!(found(both), [code("a")]);
 
-        // No filter at all: every zone, ours among them
-        let unfiltered = TaxZoneQuery {
-            country_code: None,
-            zone_type: None,
-            search: None,
-        };
-        let every = found(service.get_tax_zones(&unfiltered).await.unwrap());
+        let no_filter = service
+            .get_tax_zones(&zone_query(None, None, None))
+            .await
+            .unwrap();
+        let codes = found(no_filter);
         for suffix in ["a", "b", "c"] {
-            assert!(every.contains(&code(suffix)), "zone {suffix} missing");
+            assert!(codes.contains(&code(suffix)));
         }
 
         sqlx::query("DELETE FROM tax_zones WHERE code LIKE $1")

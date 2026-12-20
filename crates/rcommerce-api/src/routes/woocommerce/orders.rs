@@ -1,3 +1,21 @@
+// Copyright (C) 2026 PDG Global Limited (Hong Kong)
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// This file is part of rCommerce.
+//
+// rCommerce is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published
+// by the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// rCommerce is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with rCommerce.  If not, see <https://www.gnu.org/licenses/>.
+
 //! WooCommerce-compatible order endpoints.
 //!
 //! GET /wp-json/wc/v3/orders
@@ -291,7 +309,7 @@ async fn map_order(
         ),
         created_via: "checkout".to_string(),
         version: "9.9.0".to_string(),
-        status: map_order_status(&format!("{:?}", order.status).to_lowercase()),
+        status: map_order_status(order.status.as_label()),
         currency: order.currency.to_string(),
         date_created: order.created_at.to_rfc3339(),
         date_created_gmt: order.created_at.to_rfc3339().replace("+00:00", "Z"),
@@ -347,11 +365,28 @@ pub async fn list_orders(
     Extension(auth): Extension<ApiKeyAuth>,
     Query(params): Query<OrderListParams>,
 ) -> Response {
+    if let Some(refusal) = super::require_read(&auth, rcommerce_core::services::Resource::Orders) {
+        return refusal;
+    }
     let (page, per_page) = pagination::parse_pagination(params.page, params.per_page);
     let customer_id = auth.customer_id;
 
-    // Map WooCommerce status to rCommerce status
-    let rcommerce_status = params.status.as_ref().map(|s| unmap_order_status(s));
+    // Parse the WooCommerce status filter: `any`/empty = no filter, a comma
+    // list = match any listed. Unknown values are a 400, never a silent
+    // "pending" subset (#145).
+    let rcommerce_status = match params.status.as_deref() {
+        None => None,
+        Some(raw) => match parse_status_filter(raw) {
+            Ok(statuses) => statuses,
+            Err(bad) => {
+                return super::super::woocommerce_error(
+                    400,
+                    "woocommerce_rest_invalid_status",
+                    &format!("Invalid order status: {bad}."),
+                );
+            }
+        },
+    };
 
     // Parse after date filter (ISO8601 format)
     let after_date = params
@@ -365,18 +400,21 @@ pub async fn list_orders(
         });
 
     // If querying for "processing" status and no after parameter, filter to last 72 hours
-    let effective_after =
-        if rcommerce_status.as_deref() == Some("confirmed") && after_date.is_none() {
-            Some(chrono::Utc::now() - chrono::Duration::hours(72))
-        } else {
-            after_date
-        };
+    let effective_after = if rcommerce_status
+        .as_ref()
+        .is_some_and(|statuses| statuses.iter().any(|s| s == "confirmed"))
+        && after_date.is_none()
+    {
+        Some(chrono::Utc::now() - chrono::Duration::hours(72))
+    } else {
+        after_date
+    };
 
     let orders = if let Some(cid) = customer_id {
         if let Some(ref status) = rcommerce_status {
             if let Some(after) = effective_after {
                 sqlx::query_as::<_, rcommerce_core::models::Order>(
-                    "SELECT id, order_number, customer_id, customer_email, currency::text AS currency_text, order_type, subtotal, tax_total, shipping_total, discount_total, total, status, payment_status, fulfillment_status, billing_address_id, shipping_address_id, payment_method, shipping_method, notes, tags, draft, subscription_id, billing_cycle, coupon_code, coupon_id, ip_address, user_agent, metadata, shipping_address, billing_address, created_at, updated_at, completed_at, cancelled_at FROM orders WHERE customer_id = $1 AND status = $2::order_status AND created_at >= $3 ORDER BY created_at DESC LIMIT $4 OFFSET $5",
+                    "SELECT id, order_number, customer_id, customer_email, currency::text AS currency_text, order_type, subtotal, tax_total, shipping_total, discount_total, total, status, payment_status, fulfillment_status, billing_address_id, shipping_address_id, payment_method, shipping_method, notes, tags, draft, subscription_id, billing_cycle, coupon_code, coupon_id, ip_address, user_agent, metadata, shipping_address, billing_address, created_at, updated_at, completed_at, cancelled_at FROM orders WHERE customer_id = $1 AND status = ANY($2::order_status[]) AND created_at >= $3 ORDER BY created_at DESC LIMIT $4 OFFSET $5",
                 )
                 .bind(cid)
                 .bind(status)
@@ -387,7 +425,7 @@ pub async fn list_orders(
                 .await
             } else {
                 sqlx::query_as::<_, rcommerce_core::models::Order>(
-                    "SELECT id, order_number, customer_id, customer_email, currency::text AS currency_text, order_type, subtotal, tax_total, shipping_total, discount_total, total, status, payment_status, fulfillment_status, billing_address_id, shipping_address_id, payment_method, shipping_method, notes, tags, draft, subscription_id, billing_cycle, coupon_code, coupon_id, ip_address, user_agent, metadata, shipping_address, billing_address, created_at, updated_at, completed_at, cancelled_at FROM orders WHERE customer_id = $1 AND status = $2::order_status ORDER BY created_at DESC LIMIT $3 OFFSET $4",
+                    "SELECT id, order_number, customer_id, customer_email, currency::text AS currency_text, order_type, subtotal, tax_total, shipping_total, discount_total, total, status, payment_status, fulfillment_status, billing_address_id, shipping_address_id, payment_method, shipping_method, notes, tags, draft, subscription_id, billing_cycle, coupon_code, coupon_id, ip_address, user_agent, metadata, shipping_address, billing_address, created_at, updated_at, completed_at, cancelled_at FROM orders WHERE customer_id = $1 AND status = ANY($2::order_status[]) ORDER BY created_at DESC LIMIT $3 OFFSET $4",
                 )
                 .bind(cid)
                 .bind(status)
@@ -422,7 +460,7 @@ pub async fn list_orders(
         if let Some(ref status) = rcommerce_status {
             if let Some(after) = effective_after {
                 sqlx::query_as::<_, rcommerce_core::models::Order>(
-                    "SELECT id, order_number, customer_id, customer_email, currency::text AS currency_text, order_type, subtotal, tax_total, shipping_total, discount_total, total, status, payment_status, fulfillment_status, billing_address_id, shipping_address_id, payment_method, shipping_method, notes, tags, draft, subscription_id, billing_cycle, coupon_code, coupon_id, ip_address, user_agent, metadata, shipping_address, billing_address, created_at, updated_at, completed_at, cancelled_at FROM orders WHERE status = $1::order_status AND created_at >= $2 ORDER BY created_at DESC LIMIT $3 OFFSET $4",
+                    "SELECT id, order_number, customer_id, customer_email, currency::text AS currency_text, order_type, subtotal, tax_total, shipping_total, discount_total, total, status, payment_status, fulfillment_status, billing_address_id, shipping_address_id, payment_method, shipping_method, notes, tags, draft, subscription_id, billing_cycle, coupon_code, coupon_id, ip_address, user_agent, metadata, shipping_address, billing_address, created_at, updated_at, completed_at, cancelled_at FROM orders WHERE status = ANY($1::order_status[]) AND created_at >= $2 ORDER BY created_at DESC LIMIT $3 OFFSET $4",
                 )
                 .bind(status)
                 .bind(after)
@@ -432,7 +470,7 @@ pub async fn list_orders(
                 .await
             } else {
                 sqlx::query_as::<_, rcommerce_core::models::Order>(
-                    "SELECT id, order_number, customer_id, customer_email, currency::text AS currency_text, order_type, subtotal, tax_total, shipping_total, discount_total, total, status, payment_status, fulfillment_status, billing_address_id, shipping_address_id, payment_method, shipping_method, notes, tags, draft, subscription_id, billing_cycle, coupon_code, coupon_id, ip_address, user_agent, metadata, shipping_address, billing_address, created_at, updated_at, completed_at, cancelled_at FROM orders WHERE status = $1::order_status ORDER BY created_at DESC LIMIT $2 OFFSET $3",
+                    "SELECT id, order_number, customer_id, customer_email, currency::text AS currency_text, order_type, subtotal, tax_total, shipping_total, discount_total, total, status, payment_status, fulfillment_status, billing_address_id, shipping_address_id, payment_method, shipping_method, notes, tags, draft, subscription_id, billing_cycle, coupon_code, coupon_id, ip_address, user_agent, metadata, shipping_address, billing_address, created_at, updated_at, completed_at, cancelled_at FROM orders WHERE status = ANY($1::order_status[]) ORDER BY created_at DESC LIMIT $2 OFFSET $3",
                 )
                 .bind(status)
                 .bind(per_page)
@@ -483,7 +521,7 @@ pub async fn list_orders(
     let total: i64 = if customer_id.is_some() {
         if let Some(ref status) = rcommerce_status {
             if let Some(after) = effective_after {
-                sqlx::query_scalar("SELECT COUNT(*) FROM orders WHERE customer_id = $1 AND status = $2::order_status AND created_at >= $3")
+                sqlx::query_scalar("SELECT COUNT(*) FROM orders WHERE customer_id = $1 AND status = ANY($2::order_status[]) AND created_at >= $3")
                     .bind(customer_id)
                     .bind(status)
                     .bind(after)
@@ -491,7 +529,7 @@ pub async fn list_orders(
                     .await
                     .unwrap_or(0)
             } else {
-                sqlx::query_scalar("SELECT COUNT(*) FROM orders WHERE customer_id = $1 AND status = $2::order_status")
+                sqlx::query_scalar("SELECT COUNT(*) FROM orders WHERE customer_id = $1 AND status = ANY($2::order_status[])")
                     .bind(customer_id)
                     .bind(status)
                     .fetch_one(state.db.pool())
@@ -519,18 +557,20 @@ pub async fn list_orders(
     } else {
         if let Some(ref status) = rcommerce_status {
             if let Some(after) = effective_after {
-                sqlx::query_scalar("SELECT COUNT(*) FROM orders WHERE status = $1::order_status AND created_at >= $2")
+                sqlx::query_scalar("SELECT COUNT(*) FROM orders WHERE status = ANY($1::order_status[]) AND created_at >= $2")
                     .bind(status)
                     .bind(after)
                     .fetch_one(state.db.pool())
                     .await
                     .unwrap_or(0)
             } else {
-                sqlx::query_scalar("SELECT COUNT(*) FROM orders WHERE status = $1::order_status")
-                    .bind(status)
-                    .fetch_one(state.db.pool())
-                    .await
-                    .unwrap_or(0)
+                sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM orders WHERE status = ANY($1::order_status[])",
+                )
+                .bind(status)
+                .fetch_one(state.db.pool())
+                .await
+                .unwrap_or(0)
             }
         } else {
             if let Some(after) = effective_after {
@@ -747,10 +787,13 @@ async fn notify_customer_shipped(state: &AppState, order_id: uuid::Uuid) {
 /// text column, one `[timestamp] text` line per note.
 pub async fn create_order_note(
     State(state): State<AppState>,
-    Extension(_auth): Extension<ApiKeyAuth>,
+    Extension(auth): Extension<ApiKeyAuth>,
     Path(id): Path<String>,
     Json(body): Json<CreateOrderNoteRequest>,
 ) -> Response {
+    if let Some(refusal) = super::require_order_write(&auth) {
+        return refusal;
+    }
     let order_id = match resolve_order_id(&state, &id).await {
         Ok(uuid) => uuid,
         Err(response) => return response,
@@ -772,7 +815,7 @@ pub async fn create_order_note(
     let note_id = existing
         .as_deref()
         .map(str::lines)
-        .map(|mut l| l.filter(|line| !line.trim().is_empty()).count() as i64)
+        .map(|l| l.filter(|line| !line.trim().is_empty()).count() as i64)
         .unwrap_or(0)
         + 1;
 
@@ -818,6 +861,9 @@ pub async fn get_order(
     Extension(auth): Extension<ApiKeyAuth>,
     Path(id): Path<String>,
 ) -> Response {
+    if let Some(refusal) = super::require_read(&auth, rcommerce_core::services::Resource::Orders) {
+        return refusal;
+    }
     let order_id = match resolve_order_id(&state, &id).await {
         Ok(uuid) => uuid,
         Err(response) => return response,
@@ -867,49 +913,190 @@ pub async fn get_order(
 }
 
 /// PUT /wp-json/wc/v3/orders/:id
+/// Allowed order-status transitions for the Woo write path. Cancel and
+/// refund are refused before this is consulted (they must go through the
+/// dedicated flows); terminal states accept no change; re-sending the
+/// current status is a no-op so idempotent ERP updates keep working.
+/// `completed` is only reachable once the order is being prepared or held —
+/// never straight from `pending`.
+fn wc_status_transition_allowed(current: &str, target: &str) -> bool {
+    if current == target {
+        return true;
+    }
+    matches!(
+        (current, target),
+        ("pending", "confirmed")
+            | ("pending", "on_hold")
+            | ("confirmed", "on_hold")
+            | ("confirmed", "completed")
+            | ("processing", "on_hold")
+            | ("processing", "completed")
+            | ("on_hold", "confirmed")
+            | ("on_hold", "processing")
+            | ("on_hold", "completed")
+    )
+}
+
 pub async fn update_order(
     State(state): State<AppState>,
     Extension(auth): Extension<ApiKeyAuth>,
     Path(id): Path<String>,
     Json(body): Json<UpdateOrderRequest>,
 ) -> Response {
+    // Writes need an orders-write scope from a store-level key
+    if let Some(refusal) = super::require_order_write(&auth) {
+        return refusal;
+    }
+
     let order_id = match resolve_order_id(&state, &id).await {
         Ok(uuid) => uuid,
         Err(response) => return response,
     };
 
     if let Some(new_status) = body.status {
+        // Unknown Woo statuses must not silently become "pending"
+        if !matches!(
+            new_status.as_str(),
+            "pending"
+                | "processing"
+                | "on-hold"
+                | "completed"
+                | "cancelled"
+                | "refunded"
+                | "failed"
+        ) {
+            return super::super::woocommerce_error(
+                400,
+                "woocommerce_rest_invalid_status",
+                "Invalid order status.",
+            );
+        }
         let rcommerce_status = unmap_order_status(&new_status);
         // Woo "completed" means shipped; "processing" means being prepared
         let fulfillment_status = fulfillment_for_wc_status(&new_status).map(str::to_string);
 
-        // Transition detection for the shipped notification: only email when
-        // the order was not already shipped. Read-only; does not change the
-        // UPDATE semantics below.
-        let was_shipped: bool = sqlx::query_scalar::<_, Option<String>>(
-            "SELECT fulfillment_status::text FROM orders WHERE id = $1",
+        // Read the order's current state once: for the ownership check, the
+        // transition rules, and the shipped-notification detection.
+        let facts = sqlx::query(
+            "SELECT status::text AS status, fulfillment_status::text AS fulfillment_status, payment_status::text AS payment_status FROM orders WHERE id = $1",
         )
         .bind(order_id)
         .fetch_optional(state.db.pool())
-        .await
-        .ok()
-        .flatten()
-        .flatten()
-        .map(|s| s == "shipped")
-        .unwrap_or(false);
+        .await;
+        let facts = match facts {
+            Ok(Some(row)) => row,
+            Ok(None) => {
+                return super::super::woocommerce_error(
+                    404,
+                    "woocommerce_rest_invalid_id",
+                    "Invalid ID.",
+                );
+            }
+            Err(e) => {
+                tracing::error!("WC order update read: {}", e);
+                return super::super::woocommerce_error(
+                    500,
+                    "internal_server_error",
+                    "Internal server error.",
+                );
+            }
+        };
+        let current_status: String = {
+            use sqlx::Row;
+            facts.get("status")
+        };
+        let payment_status: String = {
+            use sqlx::Row;
+            facts.get("payment_status")
+        };
+        // Prior fulfillment state: only a clean first shipment (pending /
+        // processing) ends the stock claim; a partly-shipped order is left alone.
+        let prior_fulfillment: Option<String> = {
+            use sqlx::Row;
+            facts
+                .try_get::<Option<String>, _>("fulfillment_status")
+                .ok()
+                .flatten()
+        };
+        // Already shipped or further (delivered): neither downgrade nor re-email
+        let already_beyond: bool = prior_fulfillment
+            .as_deref()
+            .map(|s| matches!(s, "shipped" | "delivered"))
+            .unwrap_or(false);
 
+        // Cancel and refund must go through the dedicated flows (stock and
+        // payment side effects); terminal states accept no further change;
+        // anything else follows the transition table.
+        if matches!(rcommerce_status.as_str(), "cancelled" | "refunded") {
+            return super::super::woocommerce_error(
+                400,
+                "woocommerce_rest_invalid_status",
+                "Cancelling or refunding an order must go through the cancel/refund endpoints.",
+            );
+        }
+        // Payment gate: only a paid order may move forward into being
+        // prepared or done — an unpaid order must never be marked shipped
+        // through this route, in one call or in several
+        if matches!(
+            rcommerce_status.as_str(),
+            "confirmed" | "processing" | "completed"
+        ) && payment_status != "paid"
+        {
+            return super::super::woocommerce_error(
+                400,
+                "woocommerce_rest_invalid_status",
+                "An unpaid order cannot move to this status.",
+            );
+        }
+        if !wc_status_transition_allowed(&current_status, &rcommerce_status) {
+            return super::super::woocommerce_error(
+                400,
+                "woocommerce_rest_invalid_status",
+                "Invalid order status transition.",
+            );
+        }
+
+        // Race guard + shipment in ONE transaction. The status we validated
+        // must still be on the row (a concurrent cancel turns this into 0 rows
+        // and a 409 instead of silently overwriting it). When this call moves
+        // the order into shipped/done, the committed reservations' claim on
+        // stock ends in the SAME transaction, so a later refund cannot restock
+        // goods that already shipped — mirroring persist_manual_fulfillment.
+        // The Woo/ERP path used to mark orders shipped WITHOUT ending the
+        // claim; that left reserved stock high for goods that already shipped.
+        let mut tx = match state.db.pool().begin().await {
+            Ok(tx) => tx,
+            Err(e) => {
+                tracing::error!("WC order update begin: {}", e);
+                return super::super::woocommerce_error(
+                    500,
+                    "internal_server_error",
+                    "Internal server error.",
+                );
+            }
+        };
         let result = sqlx::query(
             "UPDATE orders SET status = $1::order_status, \
-             fulfillment_status = COALESCE($2::fulfillment_status, fulfillment_status), \
-             updated_at = NOW() WHERE id = $3",
+             fulfillment_status = CASE WHEN fulfillment_status IN ('shipped', 'delivered') \
+                 THEN fulfillment_status \
+                 ELSE COALESCE($2::fulfillment_status, fulfillment_status) END, \
+             updated_at = NOW() WHERE id = $3 AND status = $4::order_status",
         )
         .bind(&rcommerce_status)
         .bind(&fulfillment_status)
         .bind(order_id)
-        .execute(state.db.pool())
+        .bind(&current_status)
+        .execute(&mut *tx)
         .await;
 
         match result {
+            Ok(done) if done.rows_affected() == 0 => {
+                return super::super::woocommerce_error(
+                    409,
+                    "woocommerce_rest_conflict",
+                    "The order changed while the update was being applied; read it again and retry.",
+                );
+            }
             Ok(_) => {}
             Err(e) => {
                 tracing::error!("WC order update: {}", e);
@@ -921,13 +1108,164 @@ pub async fn update_order(
             }
         }
 
-        if fulfillment_status.as_deref() == Some("shipped") && !was_shipped {
+        // End the committed stock claim only on a clean first shipment (prior
+        // fulfillment pending/processing). A partly-shipped order is left
+        // alone; an already-shipped/delivered order has no committed claim
+        // left. fulfill_reservation_on is guarded on committed + FOR UPDATE,
+        // so a resend or a second shipped path fires nothing (idempotent).
+        let now_shipped = fulfillment_status.as_deref() == Some("shipped");
+        let first_shipment = matches!(
+            prior_fulfillment.as_deref(),
+            None | Some("pending") | Some("processing")
+        );
+        if now_shipped && first_shipment {
+            let reservations = sqlx::query_as::<_, rcommerce_core::inventory::StockReservation>(
+                "SELECT * FROM stock_reservations WHERE order_id = $1 AND status = 'committed' ORDER BY product_id, variant_id, location_id, id",
+            )
+            .bind(order_id)
+            .fetch_all(&mut *tx)
+            .await;
+            let reservations = match reservations {
+                Ok(r) => r,
+                Err(e) => {
+                    tracing::error!("WC order update read reservations: {}", e);
+                    return super::super::woocommerce_error(
+                        500,
+                        "internal_server_error",
+                        "Internal server error.",
+                    );
+                }
+            };
+            for reservation in reservations {
+                if let Err(e) = state
+                    .inventory_service
+                    .fulfill_reservation_on(reservation.id, reservation.quantity, &mut tx)
+                    .await
+                {
+                    tracing::error!("WC order update fulfil reservation: {}", e);
+                    return super::super::woocommerce_error(
+                        500,
+                        "internal_server_error",
+                        "Internal server error.",
+                    );
+                }
+            }
+        }
+
+        if let Err(e) = tx.commit().await {
+            tracing::error!("WC order update commit: {}", e);
+            return super::super::woocommerce_error(
+                500,
+                "internal_server_error",
+                "Internal server error.",
+            );
+        }
+
+        if now_shipped && !already_beyond {
             notify_customer_shipped(&state, order_id).await;
         }
     }
 
     // Return updated order
     get_order(State(state), Extension(auth), Path(order_id.to_string())).await
+}
+
+#[cfg(test)]
+mod status_label_tests {
+    use super::*;
+    use rcommerce_core::models::OrderStatus;
+
+    /// The Woo status each database label must report. `shipped`/`delivered`
+    /// fall through to "pending" — that mapping decision is still open under
+    /// #137 and is pinned here as-is, not endorsed.
+    fn expected_wc(s: OrderStatus) -> &'static str {
+        match s {
+            OrderStatus::Pending => "pending",
+            OrderStatus::Confirmed => "processing",
+            OrderStatus::Processing => "processing",
+            OrderStatus::OnHold => "on-hold",
+            OrderStatus::Shipped | OrderStatus::Delivered => "pending",
+            OrderStatus::Completed => "completed",
+            OrderStatus::Cancelled => "cancelled",
+            OrderStatus::Refunded => "refunded",
+        }
+    }
+
+    /// map_order must feed the mapper the database label, not Debug
+    /// lowercase: "onhold" misses the on_hold arm and misreports an on-hold
+    /// order as "pending" (#137 item 1, Woo site). The exhaustive match is
+    /// the coverage guard — a new variant cannot ship without an expectation.
+    #[test]
+    fn every_order_status_label_maps_to_its_woo_status() {
+        for s in [
+            OrderStatus::Pending,
+            OrderStatus::Confirmed,
+            OrderStatus::Processing,
+            OrderStatus::OnHold,
+            OrderStatus::Shipped,
+            OrderStatus::Delivered,
+            OrderStatus::Completed,
+            OrderStatus::Cancelled,
+            OrderStatus::Refunded,
+        ] {
+            assert_eq!(
+                map_order_status(s.as_label()),
+                expected_wc(s),
+                "Woo status for {s:?} ({})",
+                s.as_label()
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod transition_tests {
+    use super::wc_status_transition_allowed;
+
+    #[test]
+    fn erp_forward_chain_is_allowed() {
+        assert!(wc_status_transition_allowed("pending", "confirmed"));
+        assert!(wc_status_transition_allowed("confirmed", "completed"));
+        assert!(wc_status_transition_allowed("processing", "completed"));
+        assert!(wc_status_transition_allowed("confirmed", "on_hold"));
+        assert!(wc_status_transition_allowed("on_hold", "confirmed"));
+        assert!(wc_status_transition_allowed("on_hold", "processing"));
+        assert!(wc_status_transition_allowed("on_hold", "completed"));
+        assert!(wc_status_transition_allowed("processing", "on_hold"));
+    }
+
+    #[test]
+    fn resending_the_current_status_is_a_noop() {
+        for status in ["pending", "confirmed", "processing", "on_hold", "completed"] {
+            assert!(wc_status_transition_allowed(status, status));
+        }
+    }
+
+    #[test]
+    fn pending_cannot_jump_to_completed() {
+        // The abuse shape from the incident: an unpaid order marked done
+        assert!(!wc_status_transition_allowed("pending", "completed"));
+    }
+
+    #[test]
+    fn terminal_states_accept_no_change() {
+        for current in ["completed", "cancelled", "refunded"] {
+            for target in ["pending", "confirmed", "processing", "on_hold"] {
+                assert!(
+                    !wc_status_transition_allowed(current, target),
+                    "{current} must not move to {target}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn backwards_moves_are_refused() {
+        assert!(!wc_status_transition_allowed("confirmed", "pending"));
+        assert!(!wc_status_transition_allowed("processing", "pending"));
+        assert!(!wc_status_transition_allowed("processing", "confirmed"));
+        assert!(!wc_status_transition_allowed("on_hold", "pending"));
+    }
 }
 
 #[cfg(test)]
@@ -951,6 +1289,7 @@ mod line_item_tests {
             weight: None,
             weight_unit: None,
             is_bundle_component: None,
+            pack_size: 1,
             metadata: serde_json::json!({}),
             created_at: chrono::Utc::now(),
         }
